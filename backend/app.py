@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 import math
 import operator
 import os
@@ -6,11 +7,13 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import jwt
 import psycopg
 from psycopg.rows import dict_row
+from pwdlib import PasswordHash
 from pydantic import BaseModel, Field
 
 load_dotenv(Path(__file__).parent / ".env")
@@ -22,7 +25,18 @@ OPS = {
     "/": operator.truediv,
 }
 
+JWT_ALGO = "HS256"
+TOKEN_EXPIRE_MINUTES = 60
+password_hash = PasswordHash.recommended()
+
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS calculations (
     id SERIAL PRIMARY KEY,
     a DOUBLE PRECISION NOT NULL,
@@ -38,6 +52,48 @@ class CalcIn(BaseModel):
     a: float = Field(allow_inf_nan=False)
     op: Literal["+", "-", "*", "/"]
     b: float = Field(allow_inf_nan=False)
+
+
+class AuthIn(BaseModel):
+    email: str
+    password: str = Field(min_length=6, max_length=128)
+
+
+def normalize_email(raw: str) -> str:
+    email = raw.strip().lower()
+    parts = email.split("@")
+    if len(parts) != 2 or not parts[0] or " " in email or "." not in parts[1]:
+        raise HTTPException(status_code=400, detail="Invalid email address")
+    return email
+
+
+def get_jwt_secret() -> str:
+    secret = os.getenv("JWT_SECRET")
+    if not secret:
+        raise RuntimeError("JWT_SECRET is not set")
+    return secret
+
+
+def create_access_token(user_id: int, email: str) -> str:
+    exp = datetime.now(timezone.utc) + timedelta(minutes=TOKEN_EXPIRE_MINUTES)
+    return jwt.encode(
+        {"sub": str(user_id), "email": email, "exp": exp},
+        get_jwt_secret(),
+        algorithm=JWT_ALGO,
+    )
+
+
+def get_current_user(authorization: str | None = Header(default=None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    token = authorization.removeprefix("Bearer ").strip()
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGO])
+        return {"id": int(payload["sub"]), "email": payload["email"]}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except (jwt.PyJWTError, KeyError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
 
 
 def compute(a: float, op: str, b: float) -> float:
@@ -89,7 +145,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 
@@ -109,6 +165,50 @@ def ready():
             {"status": "error", "database": "unavailable"},
             status_code=503,
         )
+
+
+@app.post("/api/auth/register", status_code=201)
+def register(payload: AuthIn):
+    email = normalize_email(payload.email)
+    pw_hash = password_hash.hash(payload.password)
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                "INSERT INTO users (email, password_hash) "
+                "VALUES (%s, %s) RETURNING id, email",
+                (email, pw_hash),
+            ).fetchone()
+        return row
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail="Email already registered")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/auth/login")
+def login(payload: AuthIn):
+    email = normalize_email(payload.email)
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, email, password_hash FROM users WHERE email = %s",
+                (email,),
+            ).fetchone()
+        if row is None or not password_hash.verify(payload.password, row["password_hash"]):
+            raise HTTPException(status_code=401, detail="Invalid email or password")
+        token = create_access_token(row["id"], row["email"])
+        return {
+            "access_token": token,
+            "token_type": "bearer",
+            "user": {"id": row["id"], "email": row["email"]},
+        }
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.get("/api/auth/me")
+def me(user: dict = Depends(get_current_user)):
+    return user
 
 
 @app.get("/api/history")

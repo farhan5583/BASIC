@@ -1,7 +1,9 @@
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
+import psycopg
 
 import app as backend
 
@@ -108,6 +110,88 @@ class ApiTests(unittest.TestCase):
             )
         self.assertEqual(
             res.headers.get("access-control-allow-origin"), "http://localhost:3000"
+        )
+
+    def test_cors_preflight_allows_authorization(self):
+        res = self.client.options(
+            "/api/auth/me",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization",
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn(
+            "Authorization", res.headers.get("access-control-allow-headers", "")
+        )
+
+
+class AuthTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(backend.app)
+        self.env = patch.dict(os.environ, {"JWT_SECRET": "test-secret-for-unit-tests-only-32b+"})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+
+    def test_register_success_hides_password(self):
+        with patch.object(
+            backend, "get_conn", return_value=fake_conn(fetchone={"id": 1, "email": "a@b.com"})
+        ):
+            res = self.client.post(
+                "/api/auth/register", json={"email": "A@B.com", "password": "secret"}
+            )
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.json(), {"id": 1, "email": "a@b.com"})
+        self.assertNotIn("password", res.json())
+        self.assertNotIn("password_hash", res.json())
+
+    def test_register_invalid_email_and_duplicate(self):
+        bad = self.client.post(
+            "/api/auth/register", json={"email": "not-an-email", "password": "secret"}
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        conn = MagicMock()
+        conn.execute.side_effect = psycopg.errors.UniqueViolation("dup")
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
+        with patch.object(backend, "get_conn", return_value=conn):
+            dup = self.client.post(
+                "/api/auth/register", json={"email": "a@b.com", "password": "secret"}
+            )
+        self.assertEqual(dup.status_code, 409)
+
+    def test_login_and_me_flow(self):
+        hashed = backend.password_hash.hash("secret")
+        user_row = {"id": 7, "email": "a@b.com", "password_hash": hashed}
+        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=user_row)):
+            ok = self.client.post(
+                "/api/auth/login", json={"email": "a@b.com", "password": "secret"}
+            )
+            bad = self.client.post(
+                "/api/auth/login", json={"email": "a@b.com", "password": "wrong1"}
+            )
+        self.assertEqual(ok.status_code, 200)
+        token = ok.json()["access_token"]
+        self.assertEqual(bad.status_code, 401)
+        self.assertEqual(bad.json()["detail"], "Invalid email or password")
+
+        me_ok = self.client.get(
+            "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
+        )
+        self.assertEqual(me_ok.status_code, 200)
+        self.assertEqual(me_ok.json(), {"id": 7, "email": "a@b.com"})
+
+    def test_me_rejects_missing_or_tampered_token(self):
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me", headers={"Authorization": "Bearer not-a-jwt"}
+            ).status_code,
+            401,
         )
 
 
