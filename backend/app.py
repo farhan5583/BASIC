@@ -95,6 +95,11 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
     try:
         with get_conn() as conn:
             conn.execute("SELECT 1")
