@@ -8,6 +8,11 @@ const appendDigit = (val, d) => (val === "0" ? d : val === "-0" ? `-${d}` : val 
 const appendDot = (val) => (val.includes(".") ? val : val === "" || val === "-" ? `${val}0.` : `${val}.`);
 const toggleSign = (val) => (!val || val === "0" ? val : val.startsWith("-") ? val.slice(1) : `-${val}`);
 
+const formatDetail = (data, fallback) =>
+  typeof data?.detail === "string"
+    ? data.detail
+    : data?.detail?.[0]?.msg || fallback;
+
 function TrashIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -45,6 +50,14 @@ function ThemeIcon({ mode }) {
 
 export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "system");
+  const [token, setToken] = useState(() => localStorage.getItem("token") || "");
+  const [user, setUser] = useState(null);
+  const [authChecked, setAuthChecked] = useState(() => !localStorage.getItem("token"));
+  const [authMode, setAuthMode] = useState("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState("");
   const [a, setA] = useState("");
   const [op, setOp] = useState("");
   const [b, setB] = useState("");
@@ -87,11 +100,99 @@ export default function App() {
   }
 
   useEffect(() => {
+    if (!token) {
+      setUser(null);
+      setAuthChecked(true);
+      return;
+    }
+    let active = true;
+    fetch(`${API_URL}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(async (res) => {
+        if (!active) return;
+        if (res.ok) {
+          setUser(await res.json());
+          setOnline(true);
+        } else if (res.status === 401) {
+          localStorage.removeItem("token");
+          setToken("");
+          setUser(null);
+        } else {
+          setOnline(false);
+          setAuthError("Could not verify session");
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setOnline(false);
+        setAuthError("Cannot reach backend API");
+      })
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
+  useEffect(() => {
+    if (!user) return;
     loadHistory().catch((err) => {
       setOnline(false);
       setError(err.message);
     });
-  }, []);
+  }, [user]);
+
+  async function handleAuthSubmit(e) {
+    e.preventDefault();
+    setAuthBusy(true);
+    setAuthError("");
+    const body = JSON.stringify({ email, password });
+    const headers = { "Content-Type": "application/json" };
+    try {
+      if (authMode === "register") {
+        const reg = await fetch(`${API_URL}/api/auth/register`, {
+          method: "POST",
+          headers,
+          body,
+        });
+        const regData = await reg.json();
+        if (!reg.ok) {
+          setAuthError(formatDetail(regData, "Registration failed"));
+          return;
+        }
+      }
+      const res = await fetch(`${API_URL}/api/auth/login`, {
+        method: "POST",
+        headers,
+        body,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(formatDetail(data, "Sign in failed"));
+        return;
+      }
+      localStorage.setItem("token", data.access_token);
+      setToken(data.access_token);
+      setUser(data.user);
+      setPassword("");
+      setOnline(true);
+    } catch {
+      setOnline(false);
+      setAuthError("Cannot reach backend API");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  function handleLogout() {
+    localStorage.removeItem("token");
+    setToken("");
+    setUser(null);
+    setRows([]);
+    pressClear();
+  }
 
   function pressClear() {
     setA("");
@@ -244,9 +345,85 @@ export default function App() {
               <span className={`dot${online ? "" : " offline"}`} />
               {online ? "Database Synced" : "API Offline"}
             </span>
+            {user && (
+              <button type="button" className="pill logout-btn" onClick={handleLogout} title={user.email}>
+                <span className="user-email">{user.email}</span>
+                <span className="logout-label">Logout</span>
+              </button>
+            )}
           </div>
         </header>
 
+        {!authChecked ? (
+          <section className="glass-panel auth-card" aria-busy="true">
+            <p className="subtitle">Checking session…</p>
+          </section>
+        ) : !user ? (
+          <section className="glass-panel auth-card" aria-label="Account sign in">
+            <div className="auth-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={authMode === "login"}
+                className={`theme-btn${authMode === "login" ? " active" : ""}`}
+                onClick={() => { setAuthMode("login"); setAuthError(""); }}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={authMode === "register"}
+                className={`theme-btn${authMode === "register" ? " active" : ""}`}
+                onClick={() => { setAuthMode("register"); setAuthError(""); }}
+              >
+                Create Account
+              </button>
+            </div>
+
+            <h2>{authMode === "login" ? "Welcome back" : "Create your account"}</h2>
+            <p className="auth-hint">
+              {authMode === "login"
+                ? "Sign in with your email to open Simple Calculator."
+                : "Passwords are hashed with Argon2 before saving."}
+            </p>
+
+            {authError && (
+              <div className="error-banner" role="alert">
+                {authError}
+              </div>
+            )}
+
+            <form className="auth-form" onSubmit={handleAuthSubmit}>
+              <label className="field">
+                <span>Email</span>
+                <input
+                  type="email"
+                  autoComplete="email"
+                  placeholder="you@example.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  required
+                />
+              </label>
+              <label className="field">
+                <span>Password</span>
+                <input
+                  type="password"
+                  autoComplete={authMode === "login" ? "current-password" : "new-password"}
+                  placeholder="Minimum 6 characters"
+                  minLength={6}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                />
+              </label>
+              <button type="submit" className="key eq auth-submit" disabled={authBusy}>
+                {authBusy ? "…" : authMode === "login" ? "Sign In" : "Create Account"}
+              </button>
+            </form>
+          </section>
+        ) : (
         <div className="layout">
           <section className="glass-panel" aria-label="Calculator">
             <div className="display" aria-live="polite">
@@ -320,6 +497,7 @@ export default function App() {
             )}
           </section>
         </div>
+        )}
       </main>
 
       {toast && (
