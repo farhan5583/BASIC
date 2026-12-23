@@ -38,14 +38,21 @@ class ApiTests(unittest.TestCase):
         self.client = TestClient(backend.app)
 
     def test_health_ok(self):
-        with patch.object(backend, "get_conn", return_value=fake_conn()):
+        with patch.object(backend, "get_conn") as mock_conn:
             res = self.client.get("/health")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {"status": "ok"})
+        mock_conn.assert_not_called()
+
+    def test_ready_ok(self):
+        with patch.object(backend, "get_conn", return_value=fake_conn()):
+            res = self.client.get("/ready")
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json(), {"status": "ok", "database": "connected"})
 
-    def test_health_unavailable(self):
+    def test_ready_unavailable(self):
         with patch.object(backend, "get_conn", side_effect=RuntimeError("no db")):
-            res = self.client.get("/health")
+            res = self.client.get("/ready")
         self.assertEqual(res.status_code, 503)
 
     def test_calculate_success(self):
