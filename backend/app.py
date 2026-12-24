@@ -7,9 +7,10 @@ import os
 from pathlib import Path
 import time
 from typing import Literal
+from uuid import uuid4
 
 from dotenv import load_dotenv
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import jwt
@@ -69,6 +70,45 @@ class AuthIn(BaseModel):
 class RoleIn(BaseModel):
     # superadmin can only be assigned directly in Postgres, never via API.
     role: Literal["user", "admin"]
+
+
+class UserOut(BaseModel):
+    id: int
+    email: str
+    role: str
+
+
+class LoginOut(BaseModel):
+    user: UserOut
+
+
+class CalcOut(BaseModel):
+    id: int
+    a: float
+    op: str
+    b: float
+    result: float
+    created_at: datetime
+
+
+class HistoryPageOut(BaseModel):
+    items: list[CalcOut]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class StatsOut(BaseModel):
+    total_users: int
+    total_calculations: int
+    calculations_today: int
+    top_operator: str | None
+
+
+class AdminUserOut(UserOut):
+    created_at: datetime
+    calc_count: int
 
 
 def normalize_email(raw: str) -> str:
@@ -201,11 +241,30 @@ app.add_middleware(
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    request_id = request.headers.get("x-request-id") or uuid4().hex[:12]
+    request.state.request_id = request_id
     response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    req_id = getattr(request.state, "request_id", None) or uuid4().hex[:12]
+    print(f"Unhandled error request_id={req_id} path={request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "request_id": req_id},
+        headers={
+            "X-Request-ID": req_id,
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
 
 
 @app.get("/health")
@@ -226,7 +285,7 @@ def ready():
         )
 
 
-@app.post("/api/auth/register", status_code=201)
+@app.post("/api/auth/register", status_code=201, response_model=UserOut)
 def register(payload: AuthIn, request: Request):
     check_rate_limit(request)
     email = normalize_email(payload.email)
@@ -245,7 +304,7 @@ def register(payload: AuthIn, request: Request):
         raise HTTPException(status_code=503, detail=str(exc))
 
 
-@app.post("/api/auth/login")
+@app.post("/api/auth/login", response_model=LoginOut)
 def login(payload: AuthIn, request: Request, response: Response):
     check_rate_limit(request)
     email = normalize_email(payload.email)
@@ -284,27 +343,47 @@ def logout(response: Response):
     return {"status": "ok"}
 
 
-@app.get("/api/auth/me")
+@app.get("/api/auth/me", response_model=UserOut)
 def me(user: dict = Depends(get_current_user)):
     return user
 
 
-@app.get("/api/history")
-def list_history(user: dict = Depends(get_current_user)):
+@app.get("/api/history", response_model=HistoryPageOut)
+def list_history(
+    limit: int = Query(default=10, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    op: Literal["+", "-", "*", "/"] | None = None,
+    user: dict = Depends(get_current_user),
+):
+    where = "WHERE user_id = %s"
+    params: list = [user["id"]]
+    if op is not None:
+        where += " AND op = %s"
+        params.append(op)
     try:
         with get_conn() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*)::int AS total FROM calculations {where}",
+                tuple(params),
+            ).fetchone()["total"]
             rows = conn.execute(
-                "SELECT id, a, op, b, result, created_at "
-                "FROM calculations WHERE user_id = %s "
-                "ORDER BY id DESC LIMIT 50",
-                (user["id"],),
+                f"SELECT id, a, op, b, result, created_at "
+                f"FROM calculations {where} "
+                "ORDER BY id DESC LIMIT %s OFFSET %s",
+                (*params, limit, offset),
             ).fetchall()
-        return rows
+        return {
+            "items": rows,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(rows) < total,
+        }
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
 
-@app.post("/api/calculate", status_code=201)
+@app.post("/api/calculate", status_code=201, response_model=CalcOut)
 def calculate(payload: CalcIn, user: dict = Depends(get_current_user)):
     try:
         result = compute(payload.a, payload.op, payload.b)
@@ -340,7 +419,7 @@ def delete_calculation(calc_id: int, user: dict = Depends(get_current_user)):
     return {"deleted": calc_id}
 
 
-@app.get("/api/admin/stats")
+@app.get("/api/admin/stats", response_model=StatsOut)
 def admin_stats(_: dict = Depends(require_admin)):
     try:
         with get_conn() as conn:
@@ -360,7 +439,7 @@ def admin_stats(_: dict = Depends(require_admin)):
         raise HTTPException(status_code=503, detail=str(exc))
 
 
-@app.get("/api/admin/users")
+@app.get("/api/admin/users", response_model=list[AdminUserOut])
 def admin_list_users(_: dict = Depends(require_admin)):
     try:
         with get_conn() as conn:
@@ -379,7 +458,7 @@ def admin_list_users(_: dict = Depends(require_admin)):
         raise HTTPException(status_code=503, detail=str(exc))
 
 
-@app.patch("/api/admin/users/{user_id}/role")
+@app.patch("/api/admin/users/{user_id}/role", response_model=UserOut)
 def admin_set_role(
     user_id: int, payload: RoleIn, actor: dict = Depends(require_admin)
 ):
