@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import tempfile
@@ -278,10 +279,11 @@ class AuthTests(unittest.TestCase):
             )
         self.assertEqual(dup.status_code, 409)
 
-    def test_login_sets_httponly_cookie_and_logout_clears_it(self):
+    def test_login_sets_httponly_cookies_and_logout_clears_them(self):
         hashed = backend.password_hash.hash("secret")
         login_row = {"id": 7, "email": "a@b.com", "role": "user", "password_hash": hashed}
-        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=login_row)):
+        conn = fake_conn(fetchone=login_row)
+        with patch.object(backend, "get_conn", return_value=conn):
             ok = self.client.post(
                 "/api/auth/login", json={"email": "a@b.com", "password": "secret"}
             )
@@ -291,24 +293,84 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(ok.status_code, 200)
         self.assertNotIn("access_token", ok.json())
         self.assertEqual(ok.json()["user"]["role"], "user")
-        cookie_hdr = ok.headers.get("set-cookie", "")
-        self.assertIn("access_token=", cookie_hdr)
-        self.assertIn("HttpOnly", cookie_hdr)
-        self.assertIn("SameSite=lax", cookie_hdr)
+        set_cookies = ok.headers.get_list("set-cookie")
+        access_hdr = next(c for c in set_cookies if c.startswith("access_token="))
+        refresh_hdr = next(c for c in set_cookies if c.startswith("refresh_token="))
+        self.assertIn("HttpOnly", access_hdr)
+        self.assertIn("Path=/", access_hdr)
+        self.assertIn("HttpOnly", refresh_hdr)
+        self.assertIn("Path=/api/auth", refresh_hdr)
         self.assertEqual(bad.status_code, 401)
         self.assertEqual(bad.json()["detail"], "Invalid email or password")
 
         me_row = {"id": 7, "email": "a@b.com", "role": "admin"}
         token = ok.cookies.get("access_token")
+        refresh_raw = ok.cookies.get("refresh_token")
         self.assertTrue(token)
+        self.assertTrue(refresh_raw)
+        self.client.cookies.set("access_token", token)
         with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=me_row)):
-            me_ok = self.client.get("/api/auth/me", cookies={"access_token": token})
+            me_ok = self.client.get("/api/auth/me")
         self.assertEqual(me_ok.status_code, 200)
         self.assertEqual(me_ok.json(), me_row)
 
-        out = self.client.post("/api/auth/logout")
+        self.client.cookies.set("refresh_token", refresh_raw, path="/api/auth")
+        with patch.object(backend, "get_conn", return_value=fake_conn()):
+            out = self.client.post("/api/auth/logout")
         self.assertEqual(out.status_code, 200)
-        self.assertIn("Max-Age=0", out.headers.get("set-cookie", ""))
+        out_cookies = out.headers.get_list("set-cookie")
+        self.assertTrue(any(c.startswith("access_token=") and "Max-Age=0" in c for c in out_cookies))
+        self.assertTrue(any(c.startswith("refresh_token=") and "Max-Age=0" in c for c in out_cookies))
+
+    def test_refresh_rotates_and_detects_reuse(self):
+        future = datetime.now(timezone.utc) + timedelta(days=5)
+        valid_row = {
+            "id": 10,
+            "user_id": 7,
+            "expires_at": future,
+            "revoked_at": None,
+            "email": "a@b.com",
+            "role": "user",
+        }
+        conn_ok = fake_conn(fetchone=valid_row)
+        self.client.cookies.set("refresh_token", "old-raw", path="/api/auth")
+        with patch.object(backend, "get_conn", return_value=conn_ok):
+            res = self.client.post("/api/auth/refresh")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["user"]["id"], 7)
+        self.assertNotEqual(res.cookies.get("refresh_token"), "old-raw")
+        self.assertEqual(conn_ok.execute.call_count, 3)
+
+        reused_row = {**valid_row, "revoked_at": datetime.now(timezone.utc)}
+        conn_reuse = fake_conn(fetchone=reused_row)
+        self.client.cookies.set("refresh_token", "stolen-old", path="/api/auth")
+        with patch.object(backend, "get_conn", return_value=conn_reuse):
+            bad = self.client.post("/api/auth/refresh")
+        self.assertEqual(bad.status_code, 401)
+        self.assertIn("reused", bad.json()["detail"])
+        self.assertIn("WHERE user_id = %s", conn_reuse.execute.call_args_list[1][0][0])
+
+        expired_row = {**valid_row, "expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)}
+        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=expired_row)):
+            exp_res = self.client.post("/api/auth/refresh")
+        self.assertEqual(exp_res.status_code, 401)
+        self.assertIn("expired", exp_res.json()["detail"])
+
+    def test_logout_all_requires_auth_and_revokes_all(self):
+        self.assertEqual(self.client.post("/api/auth/logout-all").status_code, 401)
+        backend.app.dependency_overrides[backend.get_current_user] = lambda: {
+            "id": 7,
+            "email": "a@b.com",
+            "role": "user",
+        }
+        conn = fake_conn()
+        with patch.object(backend, "get_conn", return_value=conn):
+            res = self.client.post("/api/auth/logout-all")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(conn.execute.call_args[0][1], (7,))
+        out_cookies = res.headers.get_list("set-cookie")
+        self.assertTrue(any(c.startswith("access_token=") and "Max-Age=0" in c for c in out_cookies))
+        self.assertTrue(any(c.startswith("refresh_token=") and "Max-Age=0" in c for c in out_cookies))
 
     def test_auth_rate_limit_returns_429(self):
         with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=None)):
