@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 
 const API_URL = import.meta.env.VITE_API_URL || "";
 const OP_LABEL = { "+": "+", "-": "−", "*": "×", "/": "÷" };
+const OP_FILTERS = ["", "+", "-", "*", "/"];
+const PAGE_SIZE = 10;
 const THEMES = ["light", "dark", "system"];
 
 const appendDigit = (val, d) => (val === "0" ? d : val === "-0" ? `-${d}` : val + d);
@@ -63,7 +65,11 @@ export default function App() {
   const [lastExpr, setLastExpr] = useState("");
   const [justSolved, setJustSolved] = useState(false);
   const [rows, setRows] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [opFilter, setOpFilter] = useState("");
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [online, setOnline] = useState(true);
   const [error, setError] = useState("");
@@ -129,16 +135,39 @@ export default function App() {
     return res;
   }
 
-  async function loadHistory(showSkeleton = false) {
+  async function loadHistory({
+    showSkeleton = false,
+    offset = 0,
+    append = false,
+    filterOp = opFilter,
+  } = {}) {
     if (showSkeleton) setHistoryLoading(true);
+    if (append) setLoadingMore(true);
     try {
-      const res = await apiFetch("/api/history");
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE),
+        offset: String(offset),
+      });
+      if (filterOp) params.set("op", filterOp);
+      const res = await apiFetch(`/api/history?${params}`);
       if (!res.ok) throw new Error("Could not load history");
-      setRows(await res.json());
+      const data = await res.json();
+      setRows((prev) => (append ? [...prev, ...data.items] : data.items));
+      setTotal(data.total);
+      setHasMore(data.has_more);
       setOnline(true);
     } finally {
       if (showSkeleton) setHistoryLoading(false);
+      if (append) setLoadingMore(false);
     }
+  }
+
+  function handleFilterChange(nextOp) {
+    if (nextOp === opFilter) return;
+    setOpFilter(nextOp);
+    loadHistory({ showSkeleton: true, offset: 0, append: false, filterOp: nextOp }).catch(
+      (err) => setError(err.message)
+    );
   }
 
   async function loadAdmin() {
@@ -193,7 +222,7 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
-    loadHistory(true).catch((err) => {
+    loadHistory({ showSkeleton: true, offset: 0, filterOp: "" }).catch((err) => {
       setOnline(false);
       setError(err.message);
     });
@@ -249,6 +278,9 @@ export default function App() {
   function resetSession() {
     setUser(null);
     setRows([]);
+    setTotal(0);
+    setHasMore(false);
+    setOpFilter("");
     setStats(null);
     setUsers([]);
     setView("calc");
@@ -683,7 +715,21 @@ export default function App() {
           <section className="glass-panel history-panel" aria-label="Calculation history">
             <div className="history-header">
               <h2>Saved History</h2>
-              <span className="count">{historyLoading ? "…" : rows.length}</span>
+              <span className="count">{historyLoading ? "…" : total}</span>
+            </div>
+
+            <div className="filter-pills" role="group" aria-label="Filter history by operator">
+              {OP_FILTERS.map((f) => (
+                <button
+                  key={f || "all"}
+                  type="button"
+                  className={`filter-pill${opFilter === f ? " active" : ""}`}
+                  aria-pressed={opFilter === f}
+                  onClick={() => handleFilterChange(f)}
+                >
+                  {f ? OP_LABEL[f] : "All"}
+                </button>
+              ))}
             </div>
 
             {historyLoading ? (
@@ -700,7 +746,9 @@ export default function App() {
                 ))}
               </div>
             ) : rows.length === 0 ? (
-              <div className="empty">No calculations saved yet.</div>
+              <div className="empty">
+                {opFilter ? "No matching calculations." : "No calculations saved yet."}
+              </div>
             ) : (
               <div className="history-list">
                 {rows.map((r) => (
@@ -725,6 +773,21 @@ export default function App() {
                     </button>
                   </article>
                 ))}
+                {hasMore && (
+                  <button
+                    type="button"
+                    className="load-more-btn"
+                    disabled={loadingMore}
+                    onClick={() =>
+                      loadHistory({ offset: rows.length, append: true }).catch((err) =>
+                        setError(err.message)
+                      )
+                    }
+                  >
+                    {loadingMore && <span className="spinner" aria-hidden="true" />}
+                    <span>{loadingMore ? "Loading…" : `Load more (${total - rows.length} left)`}</span>
+                  </button>
+                )}
               </div>
             )}
           </section>

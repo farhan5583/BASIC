@@ -780,3 +780,46 @@ button {
   .user-row { grid-template-columns: 1fr; }
   .user-actions { justify-content: flex-end; }
 }
+
+/* History operator filters & pagination */
+.filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.filter-pill {
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--row-bg);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.filter-pill:hover { background: var(--row-hover); color: var(--text); }
+.filter-pill.active {
+  background: var(--accent-grad);
+  border-color: rgba(255, 255, 255, 0.35);
+  color: #fff;
+}
+.load-more-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--op-border);
+  background: var(--op-bg);
+  color: var(--op-text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+.load-more-btn:hover:not(:disabled) { background: var(--op-hover); transform: translateY(-1px); }
+.load-more-btn:disabled { opacity: 0.65; cursor: not-allowed; }
