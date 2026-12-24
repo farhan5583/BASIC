@@ -623,15 +623,72 @@ button {
   font-size: 16px;
   margin-top: 4px;
 }
-.logout-btn {
-  cursor: pointer;
-  max-width: 240px;
-  transition: background 0.15s ease, border-color 0.15s ease;
+.logout-wrap {
+  position: relative;
 }
-.logout-btn:hover {
+.logout-split {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  max-width: 270px;
+}
+.logout-main,
+.logout-caret {
+  border: none;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.logout-main {
+  padding: 7px 10px 7px 13px;
+  min-width: 0;
+}
+.logout-caret {
+  padding: 7px 10px 7px 8px;
+  border-left: 1px solid var(--border);
+  font-size: 11px;
+}
+.logout-main:hover,
+.logout-caret:hover {
   background: var(--danger-bg);
-  border-color: var(--danger-border);
   color: var(--danger-text);
+}
+.logout-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 30;
+  min-width: 200px;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(26px) saturate(170%);
+  -webkit-backdrop-filter: blur(26px) saturate(170%);
+  box-shadow: var(--panel-shadow);
+}
+.logout-menu-item {
+  width: 100%;
+  text-align: left;
+  padding: 9px 12px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--danger-text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease;
+}
+.logout-menu-item:hover {
+  background: var(--danger-bg);
 }
 .user-email {
   overflow: hidden;

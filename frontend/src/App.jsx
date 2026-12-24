@@ -78,10 +78,31 @@ export default function App() {
   const [users, setUsers] = useState([]);
   const [adminBusy, setAdminBusy] = useState(false);
   const [pending, setPending] = useState({});
+  const [logoutMenuOpen, setLogoutMenuOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
+  const refreshPromise = useRef(null);
+  const logoutMenuRef = useRef(null);
   const isAdmin = user?.role === "admin" || user?.role === "superadmin";
   const isPending = (key) => Boolean(pending[key]);
+
+  useEffect(() => {
+    if (!logoutMenuOpen) return;
+    const onClick = (e) => {
+      if (logoutMenuRef.current && !logoutMenuRef.current.contains(e.target)) {
+        setLogoutMenuOpen(false);
+      }
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") setLogoutMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [logoutMenuOpen]);
 
   async function runPending(key, fn) {
     if (pending[key]) return;
@@ -119,7 +140,22 @@ export default function App() {
     }
   }, [theme]);
 
-  async function apiFetch(path, options = {}) {
+  function refreshSession() {
+    if (!refreshPromise.current) {
+      refreshPromise.current = fetch(`${API_URL}/api/auth/refresh`, {
+        method: "POST",
+        credentials: "include",
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null)
+        .finally(() => {
+          refreshPromise.current = null;
+        });
+    }
+    return refreshPromise.current;
+  }
+
+  async function apiFetch(path, options = {}, retried = false) {
     const res = await fetch(`${API_URL}${path}`, {
       ...options,
       credentials: "include",
@@ -129,6 +165,12 @@ export default function App() {
       },
     });
     if (res.status === 401 && user) {
+      if (!retried) {
+        const refreshed = await refreshSession();
+        if (refreshed?.user) {
+          return apiFetch(path, options, true);
+        }
+      }
       resetSession();
       throw new Error("Session expired, please sign in again");
     }
@@ -201,7 +243,9 @@ export default function App() {
           setUser(await res.json());
           setOnline(true);
         } else if (res.status === 401) {
-          setUser(null);
+          const refreshed = await refreshSession();
+          if (!active) return;
+          setUser(refreshed?.user || null);
         } else {
           setOnline(false);
           setAuthError("Could not verify session");
@@ -276,6 +320,7 @@ export default function App() {
   }
 
   function resetSession() {
+    setLogoutMenuOpen(false);
     setUser(null);
     setRows([]);
     setTotal(0);
@@ -297,6 +342,17 @@ export default function App() {
       // Clear local UI state even if network call fails.
     }
     resetSession();
+  }
+
+  async function handleLogoutAll() {
+    setLogoutMenuOpen(false);
+    try {
+      await apiFetch("/api/auth/logout-all", { method: "POST" });
+    } catch {
+      // Clear local UI state even if network call fails.
+    }
+    resetSession();
+    showToast("Logged out from all devices");
   }
 
   function pressClear() {
@@ -502,10 +558,41 @@ export default function App() {
               </button>
             )}
             {user && (
-              <button type="button" className="pill logout-btn" onClick={handleLogout} title={user.email}>
-                <span className="user-email">{user.email}</span>
-                <span className="logout-label">Logout</span>
-              </button>
+              <div className="logout-wrap" ref={logoutMenuRef}>
+                <div className="pill logout-split">
+                  <button
+                    type="button"
+                    className="logout-main"
+                    onClick={handleLogout}
+                    title={user.email}
+                  >
+                    <span className="user-email">{user.email}</span>
+                    <span className="logout-label">Logout</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="logout-caret"
+                    aria-label="More logout options"
+                    aria-haspopup="menu"
+                    aria-expanded={logoutMenuOpen}
+                    onClick={() => setLogoutMenuOpen((o) => !o)}
+                  >
+                    ▾
+                  </button>
+                </div>
+                {logoutMenuOpen && (
+                  <div className="logout-menu" role="menu">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="logout-menu-item"
+                      onClick={handleLogoutAll}
+                    >
+                      Log out from all devices
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </header>
