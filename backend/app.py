@@ -1,5 +1,5 @@
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 import math
 import operator
@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 import jwt
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from pwdlib import PasswordHash
 from pydantic import BaseModel, Field
 
@@ -52,34 +53,6 @@ def check_rate_limit(request: Request) -> None:
             headers={"Retry-After": str(retry)},
         )
     bucket.append(now)
-
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS users (
-    id SERIAL PRIMARY KEY,
-    email TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin', 'superadmin')),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-ALTER TABLE users
-    ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'
-    CHECK (role IN ('user', 'admin', 'superadmin'));
-
-CREATE TABLE IF NOT EXISTS calculations (
-    id SERIAL PRIMARY KEY,
-    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-    a DOUBLE PRECISION NOT NULL,
-    op TEXT NOT NULL CHECK (op IN ('+', '-', '*', '/')),
-    b DOUBLE PRECISION NOT NULL,
-    result DOUBLE PRECISION NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-ALTER TABLE calculations
-    ADD COLUMN IF NOT EXISTS user_id INTEGER
-    REFERENCES users(id) ON DELETE CASCADE;
-"""
 
 
 class CalcIn(BaseModel):
@@ -173,29 +146,39 @@ def compute(a: float, op: str, b: float) -> float:
     return result
 
 
-def get_conn() -> psycopg.Connection:
-    url = os.getenv("DATABASE_URL")
-    if not url:
-        raise RuntimeError("DATABASE_URL is not set")
-    # prepare_threshold=None works with both Supabase Session (5432) and Transaction (6543) poolers.
-    return psycopg.connect(url, row_factory=dict_row, prepare_threshold=None)
+pool: ConnectionPool | None = None
 
 
-def init_db() -> None:
-    with get_conn() as conn:
-        conn.execute(SCHEMA_SQL)
+@contextmanager
+def get_conn():
+    if pool is None:
+        raise RuntimeError("Database pool is not initialized")
+    with pool.connection() as conn:
+        yield conn
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    if os.getenv("DATABASE_URL"):
-        try:
-            init_db()
-        except Exception as exc:
-            print(f"Warning: could not initialize database on startup: {exc}")
+    global pool
+    url = os.getenv("DATABASE_URL")
+    if url:
+        # prepare_threshold=None works with both Supabase Session (5432) and Transaction (6543) poolers.
+        pool = ConnectionPool(
+            url,
+            min_size=1,
+            max_size=5,
+            kwargs={"row_factory": dict_row, "prepare_threshold": None},
+            open=False,
+        )
+        pool.open()
     else:
         print("Warning: DATABASE_URL is not set; database endpoints will return 503.")
-    yield
+    try:
+        yield
+    finally:
+        if pool is not None:
+            pool.close()
+            pool = None
 
 
 app = FastAPI(title="History Calculator API", lifespan=lifespan)
