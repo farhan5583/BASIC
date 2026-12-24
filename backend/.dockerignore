@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+.coverage
+htmlcov/
+test_*.py
+requirements-dev.txt
