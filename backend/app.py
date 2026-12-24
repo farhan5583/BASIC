@@ -23,6 +23,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from pwdlib import PasswordHash
 from pydantic import BaseModel, Field
+import redis
 
 load_dotenv(Path(__file__).parent / ".env")
 
@@ -41,13 +42,43 @@ REFRESH_COOKIE = "refresh_token"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
 RATE_LIMIT_MAX = 5
 RATE_LIMIT_WINDOW = 60
+STATS_CACHE_KEY = "cache:admin:stats"
+STATS_CACHE_TTL = 30
 _auth_hits: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+redis_client: redis.Redis | None = None
 password_hash = PasswordHash.recommended()
+
+
+def invalidate_stats_cache() -> None:
+    if redis_client is None:
+        return
+    try:
+        redis_client.delete(STATS_CACHE_KEY)
+    except redis.RedisError:
+        log_json("redis_error", op="invalidate_stats")
 
 
 def check_rate_limit(request: Request) -> None:
     fwd = request.headers.get("x-forwarded-for", "")
     ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "unknown")
+    if redis_client is not None:
+        try:
+            key = f"rl:{request.url.path}:{ip}"
+            count = redis_client.incr(key)
+            ttl = redis_client.ttl(key) if count > 1 else -1
+            if count == 1 or ttl == -1:
+                redis_client.expire(key, RATE_LIMIT_WINDOW)
+                ttl = RATE_LIMIT_WINDOW
+            if count > RATE_LIMIT_MAX:
+                retry = max(1, ttl)
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Too many attempts. Try again in {retry} seconds.",
+                    headers={"Retry-After": str(retry)},
+                )
+            return
+        except redis.RedisError:
+            log_json("redis_error", op="rate_limit_fallback")
     now = time.monotonic()
     bucket = _auth_hits[(ip, request.url.path)]
     while bucket and now - bucket[0] >= RATE_LIMIT_WINDOW:
@@ -282,7 +313,7 @@ def get_conn():
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global pool
+    global pool, redis_client
     url = os.getenv("DATABASE_URL")
     if url:
         # prepare_threshold=None works with both Supabase Session (5432) and Transaction (6543) poolers.
@@ -296,12 +327,23 @@ async def lifespan(_: FastAPI):
         pool.open()
     else:
         print("Warning: DATABASE_URL is not set; database endpoints will return 503.")
+    redis_url = os.getenv("REDIS_URL")
+    if redis_url:
+        redis_client = redis.from_url(
+            redis_url,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
     try:
         yield
     finally:
         if pool is not None:
             pool.close()
             pool = None
+        if redis_client is not None:
+            redis_client.close()
+            redis_client = None
 
 
 app = FastAPI(title="History Calculator API", lifespan=lifespan)
@@ -396,6 +438,7 @@ def register(payload: AuthIn, request: Request):
                 "VALUES (%s, %s) RETURNING id, email, role",
                 (email, pw_hash),
             ).fetchone()
+        invalidate_stats_cache()
         return row
     except psycopg.errors.UniqueViolation:
         raise HTTPException(status_code=409, detail="Email already registered")
@@ -583,6 +626,7 @@ def calculate(payload: CalcIn, user: dict = Depends(get_current_user)):
                 "RETURNING id, a, op, b, result, created_at",
                 (user["id"], payload.a, payload.op, payload.b, result),
             ).fetchone()
+        invalidate_stats_cache()
         return row
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
@@ -601,11 +645,20 @@ def delete_calculation(calc_id: int, user: dict = Depends(get_current_user)):
 
     if row is None:
         raise HTTPException(status_code=404, detail="Calculation not found")
+    invalidate_stats_cache()
     return {"deleted": calc_id}
 
 
 @app.get("/api/admin/stats", response_model=StatsOut)
-def admin_stats(_: dict = Depends(require_admin)):
+def admin_stats(response: Response, _: dict = Depends(require_admin)):
+    if redis_client is not None:
+        try:
+            cached = redis_client.get(STATS_CACHE_KEY)
+            if cached is not None:
+                response.headers["X-Cache"] = "HIT"
+                return json.loads(cached)
+        except redis.RedisError:
+            log_json("redis_error", op="stats_get")
     try:
         with get_conn() as conn:
             row = conn.execute(
@@ -619,9 +672,19 @@ def admin_stats(_: dict = Depends(require_admin)):
                      GROUP BY op ORDER BY COUNT(*) DESC LIMIT 1) AS top_operator
                 """
             ).fetchone()
-        return row
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+    if redis_client is not None:
+        try:
+            redis_client.setex(STATS_CACHE_KEY, STATS_CACHE_TTL, json.dumps(row))
+            response.headers["X-Cache"] = "MISS"
+        except redis.RedisError:
+            log_json("redis_error", op="stats_set")
+            response.headers["X-Cache"] = "BYPASS"
+    else:
+        response.headers["X-Cache"] = "BYPASS"
+    return row
 
 
 @app.get("/api/admin/users", response_model=list[AdminUserOut])
@@ -690,6 +753,7 @@ def admin_delete_user(user_id: int, actor: dict = Depends(require_admin)):
             enforce_can_manage(actor, target)
             write_audit(conn, actor, "user_deleted", target, {"role": target["role"]})
             conn.execute("DELETE FROM users WHERE id = %s", (user_id,))
+        invalidate_stats_cache()
         return {"deleted": user_id}
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
