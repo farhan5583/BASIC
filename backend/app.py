@@ -1,13 +1,15 @@
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import math
 import operator
 import os
 from pathlib import Path
+import time
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import jwt
@@ -27,7 +29,29 @@ OPS = {
 
 JWT_ALGO = "HS256"
 TOKEN_EXPIRE_MINUTES = 60
+AUTH_COOKIE = "access_token"
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
+RATE_LIMIT_MAX = 5
+RATE_LIMIT_WINDOW = 60
+_auth_hits: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 password_hash = PasswordHash.recommended()
+
+
+def check_rate_limit(request: Request) -> None:
+    fwd = request.headers.get("x-forwarded-for", "")
+    ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "unknown")
+    now = time.monotonic()
+    bucket = _auth_hits[(ip, request.url.path)]
+    while bucket and now - bucket[0] >= RATE_LIMIT_WINDOW:
+        bucket.popleft()
+    if len(bucket) >= RATE_LIMIT_MAX:
+        retry = max(1, math.ceil(RATE_LIMIT_WINDOW - (now - bucket[0])))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many attempts. Try again in {retry} seconds.",
+            headers={"Retry-After": str(retry)},
+        )
+    bucket.append(now)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
@@ -98,10 +122,15 @@ def create_access_token(user_id: int, email: str) -> str:
     )
 
 
-def get_current_user(authorization: str | None = Header(default=None)) -> dict:
-    if not authorization or not authorization.startswith("Bearer "):
+def get_current_user(
+    access_token: str | None = Cookie(default=None, alias=AUTH_COOKIE),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    token = access_token
+    if not token and authorization and authorization.startswith("Bearer "):
+        token = authorization.removeprefix("Bearer ").strip()
+    if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    token = authorization.removeprefix("Bearer ").strip()
     try:
         payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGO])
         user_id = int(payload["sub"])
@@ -181,9 +210,19 @@ origins = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
+    allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Content-Type", "Authorization"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @app.get("/health")
@@ -205,7 +244,8 @@ def ready():
 
 
 @app.post("/api/auth/register", status_code=201)
-def register(payload: AuthIn):
+def register(payload: AuthIn, request: Request):
+    check_rate_limit(request)
     email = normalize_email(payload.email)
     pw_hash = password_hash.hash(payload.password)
     try:
@@ -223,7 +263,8 @@ def register(payload: AuthIn):
 
 
 @app.post("/api/auth/login")
-def login(payload: AuthIn):
+def login(payload: AuthIn, request: Request, response: Response):
+    check_rate_limit(request)
     email = normalize_email(payload.email)
     try:
         with get_conn() as conn:
@@ -234,13 +275,30 @@ def login(payload: AuthIn):
         if row is None or not password_hash.verify(payload.password, row["password_hash"]):
             raise HTTPException(status_code=401, detail="Invalid email or password")
         token = create_access_token(row["id"], row["email"])
-        return {
-            "access_token": token,
-            "token_type": "bearer",
-            "user": {"id": row["id"], "email": row["email"], "role": row["role"]},
-        }
+        response.set_cookie(
+            key=AUTH_COOKIE,
+            value=token,
+            httponly=True,
+            secure=COOKIE_SECURE,
+            samesite="lax",
+            max_age=TOKEN_EXPIRE_MINUTES * 60,
+            path="/",
+        )
+        return {"user": {"id": row["id"], "email": row["email"], "role": row["role"]}}
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(
+        key=AUTH_COOKIE,
+        path="/",
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+    )
+    return {"status": "ok"}
 
 
 @app.get("/api/auth/me")
