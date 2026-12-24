@@ -4,6 +4,10 @@
 docs/
 __pycache__/
 *.pyc
+.coverage
+htmlcov/
 node_modules/
 dist/
+test-results/
+playwright-report/
 .DS_Store
