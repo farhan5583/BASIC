@@ -46,7 +46,7 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/testdb
           JWT_SECRET: ci-test-jwt-secret-minimum-32-bytes-long
-        run: python -m unittest backend/test_integration.py -v
+        run: python -m unittest discover -s backend -p "test_integration.py" -v
 
   frontend:
     runs-on: ubuntu-latest
