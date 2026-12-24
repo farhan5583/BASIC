@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -6,6 +8,7 @@ from fastapi.testclient import TestClient
 import psycopg
 
 import app as backend
+import migrate
 
 
 def fake_conn(fetchone=None, fetchall=None):
@@ -369,6 +372,53 @@ class AdminRbacTests(unittest.TestCase):
             return_value=fake_conn(fetchone={"id": 3, "role": "superadmin"}),
         ):
             self.assertEqual(self.client.delete("/api/admin/users/3").status_code, 403)
+
+
+class MigrationAndPoolTests(unittest.TestCase):
+    def test_get_conn_raises_when_pool_missing(self):
+        with patch.object(backend, "pool", None):
+            with self.assertRaises(RuntimeError):
+                with backend.get_conn():
+                    pass
+
+    def test_apply_migrations_orders_and_skips_applied(self):
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.fetchall.return_value = [("001_init.sql",)]
+        conn.execute.return_value = cur
+        conn.transaction.return_value.__enter__.return_value = None
+        conn.transaction.return_value.__exit__.return_value = False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "002_auth.sql").write_text("CREATE TABLE u (id INT);", encoding="utf-8")
+            (d / "001_init.sql").write_text("CREATE TABLE c (id INT);", encoding="utf-8")
+            (d / "003_role.sql").write_text("ALTER TABLE u ADD r TEXT;", encoding="utf-8")
+            ran = migrate.apply_migrations(conn, d)
+
+        self.assertEqual(ran, ["002_auth.sql", "003_role.sql"])
+
+    def test_apply_migrations_stops_on_failure(self):
+        conn = MagicMock()
+        cur = MagicMock()
+        cur.fetchall.return_value = []
+
+        def side_effect(sql, *args):
+            if "BROKEN SQL" in sql:
+                raise RuntimeError("boom")
+            return cur
+
+        conn.execute.side_effect = side_effect
+        conn.transaction.return_value.__enter__.return_value = None
+        conn.transaction.return_value.__exit__.return_value = False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "001_bad.sql").write_text("BROKEN SQL;", encoding="utf-8")
+            (d / "002_never.sql").write_text("SELECT 1;", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                migrate.apply_migrations(conn, d)
+            conn.transaction.return_value.__exit__.assert_called_once()
 
 
 if __name__ == "__main__":
