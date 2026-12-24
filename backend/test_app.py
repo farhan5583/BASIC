@@ -165,6 +165,7 @@ class ApiTests(unittest.TestCase):
 
 class AuthTests(unittest.TestCase):
     def setUp(self):
+        backend._auth_hits.clear()
         self.client = TestClient(backend.app)
         self.env = patch.dict(
             os.environ, {"JWT_SECRET": "test-secret-for-unit-tests-only-32b+"}
@@ -172,6 +173,7 @@ class AuthTests(unittest.TestCase):
         self.env.start()
 
     def tearDown(self):
+        backend._auth_hits.clear()
         backend.app.dependency_overrides.clear()
         self.env.stop()
 
@@ -205,7 +207,7 @@ class AuthTests(unittest.TestCase):
             )
         self.assertEqual(dup.status_code, 409)
 
-    def test_login_and_me_flow(self):
+    def test_login_sets_httponly_cookie_and_logout_clears_it(self):
         hashed = backend.password_hash.hash("secret")
         login_row = {"id": 7, "email": "a@b.com", "role": "user", "password_hash": hashed}
         with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=login_row)):
@@ -216,18 +218,45 @@ class AuthTests(unittest.TestCase):
                 "/api/auth/login", json={"email": "a@b.com", "password": "wrong1"}
             )
         self.assertEqual(ok.status_code, 200)
+        self.assertNotIn("access_token", ok.json())
         self.assertEqual(ok.json()["user"]["role"], "user")
-        token = ok.json()["access_token"]
+        cookie_hdr = ok.headers.get("set-cookie", "")
+        self.assertIn("access_token=", cookie_hdr)
+        self.assertIn("HttpOnly", cookie_hdr)
+        self.assertIn("SameSite=lax", cookie_hdr)
         self.assertEqual(bad.status_code, 401)
         self.assertEqual(bad.json()["detail"], "Invalid email or password")
 
         me_row = {"id": 7, "email": "a@b.com", "role": "admin"}
+        token = ok.cookies.get("access_token")
+        self.assertTrue(token)
         with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=me_row)):
-            me_ok = self.client.get(
-                "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
-            )
+            me_ok = self.client.get("/api/auth/me", cookies={"access_token": token})
         self.assertEqual(me_ok.status_code, 200)
         self.assertEqual(me_ok.json(), me_row)
+
+        out = self.client.post("/api/auth/logout")
+        self.assertEqual(out.status_code, 200)
+        self.assertIn("Max-Age=0", out.headers.get("set-cookie", ""))
+
+    def test_auth_rate_limit_returns_429(self):
+        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=None)):
+            for _ in range(backend.RATE_LIMIT_MAX):
+                res = self.client.post(
+                    "/api/auth/login", json={"email": "a@b.com", "password": "wrong1"}
+                )
+                self.assertEqual(res.status_code, 401)
+            blocked = self.client.post(
+                "/api/auth/login", json={"email": "a@b.com", "password": "wrong1"}
+            )
+        self.assertEqual(blocked.status_code, 429)
+        self.assertIn("Retry-After", blocked.headers)
+
+    def test_security_headers_present(self):
+        res = self.client.get("/health")
+        self.assertEqual(res.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(res.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(res.headers.get("referrer-policy"), "no-referrer")
 
     def test_me_rejects_missing_tampered_or_deleted_user(self):
         self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
