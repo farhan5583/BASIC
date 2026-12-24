@@ -1,10 +1,12 @@
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
 import math
 import operator
 import os
 from pathlib import Path
+import secrets
 import time
 from typing import Literal
 from uuid import uuid4
@@ -30,8 +32,10 @@ OPS = {
 }
 
 JWT_ALGO = "HS256"
-TOKEN_EXPIRE_MINUTES = 60
+TOKEN_EXPIRE_MINUTES = 15
+REFRESH_EXPIRE_DAYS = 7
 AUTH_COOKIE = "access_token"
+REFRESH_COOKIE = "refresh_token"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
 RATE_LIMIT_MAX = 5
 RATE_LIMIT_WINDOW = 60
@@ -133,6 +137,53 @@ def create_access_token(user_id: int, email: str) -> str:
         get_jwt_secret(),
         algorithm=JWT_ALGO,
     )
+
+
+def hash_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def issue_refresh_token(conn, user_id: int) -> str:
+    raw = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=REFRESH_EXPIRE_DAYS)
+    conn.execute(
+        "INSERT INTO refresh_tokens (user_id, token_hash, expires_at) "
+        "VALUES (%s, %s, %s)",
+        (user_id, hash_token(raw), expires_at),
+    )
+    return raw
+
+
+def set_auth_cookies(response: Response, user_id: int, email: str, refresh_raw: str) -> None:
+    response.set_cookie(
+        key=AUTH_COOKIE,
+        value=create_access_token(user_id, email),
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=TOKEN_EXPIRE_MINUTES * 60,
+        path="/",
+    )
+    response.set_cookie(
+        key=REFRESH_COOKIE,
+        value=refresh_raw,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=REFRESH_EXPIRE_DAYS * 86400,
+        path="/api/auth",
+    )
+
+
+def clear_auth_cookies(response: Response) -> None:
+    for key, path in ((AUTH_COOKIE, "/"), (REFRESH_COOKIE, "/api/auth")):
+        response.delete_cookie(
+            key=key,
+            path=path,
+            httponly=True,
+            secure=COOKIE_SECURE,
+            samesite="lax",
+        )
 
 
 def get_current_user(
@@ -314,32 +365,118 @@ def login(payload: AuthIn, request: Request, response: Response):
                 "SELECT id, email, role, password_hash FROM users WHERE email = %s",
                 (email,),
             ).fetchone()
-        if row is None or not password_hash.verify(payload.password, row["password_hash"]):
-            raise HTTPException(status_code=401, detail="Invalid email or password")
-        token = create_access_token(row["id"], row["email"])
-        response.set_cookie(
-            key=AUTH_COOKIE,
-            value=token,
-            httponly=True,
-            secure=COOKIE_SECURE,
-            samesite="lax",
-            max_age=TOKEN_EXPIRE_MINUTES * 60,
-            path="/",
-        )
+            if row is None or not password_hash.verify(payload.password, row["password_hash"]):
+                raise HTTPException(status_code=401, detail="Invalid email or password")
+            refresh_raw = issue_refresh_token(conn, row["id"])
+        set_auth_cookies(response, row["id"], row["email"], refresh_raw)
         return {"user": {"id": row["id"], "email": row["email"], "role": row["role"]}}
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
 
+@app.post("/api/auth/refresh", response_model=LoginOut)
+def refresh(
+    response: Response,
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
+):
+    if not refresh_token:
+        clear_auth_cookies(response)
+        raise HTTPException(status_code=401, detail="Missing refresh token")
+    token_hash = hash_token(refresh_token)
+    reused = False
+    expired = False
+    missing = False
+    user_info = None
+    new_refresh = None
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked_at,
+                       u.email, u.role
+                FROM refresh_tokens rt
+                JOIN users u ON u.id = rt.user_id
+                WHERE rt.token_hash = %s
+                FOR UPDATE OF rt
+                """,
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                missing = True
+            elif row["revoked_at"] is not None:
+                # Reuse of a rotated/revoked token signals theft: revoke all user sessions.
+                conn.execute(
+                    "UPDATE refresh_tokens SET revoked_at = NOW() "
+                    "WHERE user_id = %s AND revoked_at IS NULL",
+                    (row["user_id"],),
+                )
+                reused = True
+            elif row["expires_at"] <= datetime.now(timezone.utc):
+                conn.execute(
+                    "UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = %s",
+                    (row["id"],),
+                )
+                expired = True
+            else:
+                conn.execute(
+                    "UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = %s",
+                    (row["id"],),
+                )
+                new_refresh = issue_refresh_token(conn, row["user_id"])
+                user_info = {
+                    "id": row["user_id"],
+                    "email": row["email"],
+                    "role": row["role"],
+                }
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    if missing or reused or expired:
+        clear_auth_cookies(response)
+        detail = (
+            "Refresh token reused; all sessions revoked"
+            if reused
+            else "Refresh token expired"
+            if expired
+            else "Invalid refresh token"
+        )
+        raise HTTPException(status_code=401, detail=detail)
+
+    set_auth_cookies(response, user_info["id"], user_info["email"], new_refresh)
+    return {"user": user_info}
+
+
 @app.post("/api/auth/logout")
-def logout(response: Response):
-    response.delete_cookie(
-        key=AUTH_COOKIE,
-        path="/",
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="lax",
-    )
+def logout(
+    response: Response,
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE),
+):
+    if refresh_token:
+        try:
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE refresh_tokens SET revoked_at = NOW() "
+                    "WHERE token_hash = %s AND revoked_at IS NULL",
+                    (hash_token(refresh_token),),
+                )
+        except RuntimeError:
+            pass
+    clear_auth_cookies(response)
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/logout-all")
+def logout_all(response: Response, user: dict = Depends(get_current_user)):
+    try:
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE refresh_tokens SET revoked_at = NOW() "
+                "WHERE user_id = %s AND revoked_at IS NULL",
+                (user["id"],),
+            )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    clear_auth_cookies(response)
     return {"status": "ok"}
 
 
