@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -488,7 +490,7 @@ class AdminRbacTests(unittest.TestCase):
         cur_find.fetchone.return_value = {"id": 2, "email": "a@b.com", "role": "admin"}
         cur_upd = MagicMock()
         cur_upd.fetchone.return_value = {"id": 2, "email": "a@b.com", "role": "user"}
-        conn.execute.side_effect = [cur_find, cur_upd]
+        conn.execute.side_effect = [cur_find, cur_upd, MagicMock()]
         conn.__enter__.return_value = conn
         conn.__exit__.return_value = False
         with patch.object(backend, "get_conn", return_value=conn):
@@ -499,9 +501,74 @@ class AdminRbacTests(unittest.TestCase):
         with patch.object(
             backend,
             "get_conn",
-            return_value=fake_conn(fetchone={"id": 3, "role": "superadmin"}),
+            return_value=fake_conn(fetchone={"id": 3, "email": "s@b.com", "role": "superadmin"}),
         ):
             self.assertEqual(self.client.delete("/api/admin/users/3").status_code, 403)
+
+    def test_audit_logged_on_role_change_and_delete(self):
+        self.as_role("superadmin", user_id=1)
+        conn = MagicMock()
+        cur_find = MagicMock()
+        cur_find.fetchone.return_value = {"id": 2, "email": "u@b.com", "role": "user"}
+        cur_upd = MagicMock()
+        cur_upd.fetchone.return_value = {"id": 2, "email": "u@b.com", "role": "admin"}
+        cur_aud = MagicMock()
+        conn.execute.side_effect = [cur_find, cur_upd, cur_aud]
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
+        with patch.object(backend, "get_conn", return_value=conn):
+            res = self.client.patch("/api/admin/users/2/role", json={"role": "admin"})
+        self.assertEqual(res.status_code, 200)
+        audit_sql = conn.execute.call_args_list[2][0][0]
+        self.assertIn("INSERT INTO audit_logs", audit_sql)
+        self.assertEqual(conn.execute.call_args_list[2][0][1][2], "role_changed")
+
+        conn_del = MagicMock()
+        cur_del_find = MagicMock()
+        cur_del_find.fetchone.return_value = {"id": 2, "email": "u@b.com", "role": "user"}
+        conn_del.execute.side_effect = [cur_del_find, MagicMock(), MagicMock()]
+        conn_del.__enter__.return_value = conn_del
+        conn_del.__exit__.return_value = False
+        with patch.object(backend, "get_conn", return_value=conn_del):
+            del_res = self.client.delete("/api/admin/users/2")
+        self.assertEqual(del_res.status_code, 200)
+        self.assertIn("INSERT INTO audit_logs", conn_del.execute.call_args_list[1][0][0])
+        self.assertEqual(conn_del.execute.call_args_list[1][0][1][2], "user_deleted")
+
+    def test_audit_endpoint_rbac_and_shape(self):
+        self.as_role("user")
+        self.assertEqual(self.client.get("/api/admin/audit").status_code, 403)
+
+        self.as_role("admin")
+        audit_rows = [
+            {
+                "id": 1,
+                "actor_id": 1,
+                "actor_email": "boss@b.com",
+                "action": "role_changed",
+                "target_id": 2,
+                "target_email": "u@b.com",
+                "details": {"from": "user", "to": "admin"},
+                "created_at": "2026-12-24T00:00:00+00:00",
+            }
+        ]
+        with patch.object(backend, "get_conn", return_value=fake_conn(fetchall=audit_rows)):
+            res = self.client.get("/api/admin/audit")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()[0]["action"], "role_changed")
+
+    def test_structured_json_request_log_skips_health(self):
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            self.client.get("/health")
+            self.client.get("/api/admin/audit", headers={"X-Request-ID": "log-7"})
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1)
+        entry = json.loads(lines[0])
+        self.assertEqual(entry["event"], "http_request")
+        self.assertEqual(entry["request_id"], "log-7")
+        self.assertEqual(entry["path"], "/api/admin/audit")
+        self.assertIn("duration_ms", entry)
 
 
 class MigrationAndPoolTests(unittest.TestCase):

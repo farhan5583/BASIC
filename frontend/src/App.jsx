@@ -76,6 +76,7 @@ export default function App() {
   const [view, setView] = useState("calc");
   const [stats, setStats] = useState(null);
   const [users, setUsers] = useState([]);
+  const [auditLogs, setAuditLogs] = useState([]);
   const [adminBusy, setAdminBusy] = useState(false);
   const [pending, setPending] = useState({});
   const [logoutMenuOpen, setLogoutMenuOpen] = useState(false);
@@ -216,16 +217,19 @@ export default function App() {
     setAdminBusy(true);
     setError("");
     try {
-      const [sRes, uRes] = await Promise.all([
+      const [sRes, uRes, aRes] = await Promise.all([
         apiFetch("/api/admin/stats"),
         apiFetch("/api/admin/users"),
+        apiFetch("/api/admin/audit?limit=20"),
       ]);
-      if (!sRes.ok || !uRes.ok) {
-        const data = await (!sRes.ok ? sRes : uRes).json();
+      if (!sRes.ok || !uRes.ok || !aRes.ok) {
+        const failed = !sRes.ok ? sRes : !uRes.ok ? uRes : aRes;
+        const data = await failed.json();
         throw new Error(formatDetail(data, "Could not load admin data"));
       }
       setStats(await sRes.json());
       setUsers(await uRes.json());
+      setAuditLogs(await aRes.json());
       setOnline(true);
     } catch (err) {
       setError(err.message);
@@ -328,6 +332,7 @@ export default function App() {
     setOpFilter("");
     setStats(null);
     setUsers([]);
+    setAuditLogs([]);
     setView("calc");
     pressClear();
   }
@@ -552,7 +557,10 @@ export default function App() {
               <button
                 type="button"
                 className={`pill admin-toggle${view === "admin" ? " active" : ""}`}
-                onClick={() => setView((v) => (v === "admin" ? "calc" : "admin"))}
+                onClick={() => {
+                  if (view !== "admin") setAdminBusy(true);
+                  setView((v) => (v === "admin" ? "calc" : "admin"));
+                }}
               >
                 {view === "admin" ? "Calculator" : "Admin"}
               </button>
@@ -702,11 +710,21 @@ export default function App() {
 
             <div className="history-header admin-users-head">
               <h2>Users</h2>
-              <span className="count">{users.length}</span>
+              <span className="count">{adminBusy && users.length === 0 ? "…" : users.length}</span>
             </div>
 
             {adminBusy && users.length === 0 ? (
-              <div className="empty">Loading users…</div>
+              <div className="users-list" aria-busy="true" aria-label="Loading users">
+                {[0, 1].map((i) => (
+                  <div className="history-row user-row skeleton-row" key={i} aria-hidden="true">
+                    <div className="row-body">
+                      <div className="skel skel-expr" />
+                      <div className="skel skel-time" />
+                    </div>
+                    <div className="skel skel-btn" />
+                  </div>
+                ))}
+              </div>
             ) : (
               <div className="users-list">
                 {users.map((u) => (
@@ -753,6 +771,63 @@ export default function App() {
                     )}
                   </article>
                 ))}
+              </div>
+            )}
+
+            <div className="history-header audit-head">
+              <h2>Audit Log</h2>
+              <span className="count">{adminBusy && auditLogs.length === 0 ? "…" : auditLogs.length}</span>
+            </div>
+
+            {adminBusy && auditLogs.length === 0 ? (
+              <div className="audit-list" aria-busy="true" aria-label="Loading audit logs">
+                {[0, 1].map((i) => (
+                  <div className="history-row audit-row skeleton-row" key={i} aria-hidden="true">
+                    <div className="row-body">
+                      <div className="skel skel-expr" />
+                      <div className="skel skel-time" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : auditLogs.length === 0 ? (
+              <div className="empty audit-empty">No admin actions recorded yet.</div>
+            ) : (
+              <div className="audit-list">
+                {auditLogs.map((log) => {
+                  const target = log.target_email || `user #${log.target_id}`;
+                  const isDelete = log.action === "user_deleted";
+                  const isPromote = log.action === "role_changed" && log.details.to === "admin";
+                  const badge = isDelete ? "Deleted" : isPromote ? "Promoted" : "Demoted";
+                  return (
+                    <article className="history-row audit-row" key={log.id}>
+                      <div className="row-body">
+                        <div className="user-row-top">
+                          <span className={`role-badge ${isDelete ? "audit-del" : "role-admin"}`}>
+                            {badge}
+                          </span>
+                          <span className="audit-msg">
+                            {log.action === "role_changed" ? (
+                              <>
+                                <strong>{log.actor_email}</strong> changed <strong>{target}</strong>{" "}
+                                from <strong>{log.details.from}</strong> to{" "}
+                                <strong>{log.details.to}</strong>
+                              </>
+                            ) : (
+                              <>
+                                <strong>{log.actor_email}</strong> deleted <strong>{target}</strong>{" "}
+                                ({log.details.role || "unknown"})
+                              </>
+                            )}
+                          </span>
+                        </div>
+                        <div className="row-time">
+                          {new Date(log.created_at).toLocaleString()}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
             )}
           </section>

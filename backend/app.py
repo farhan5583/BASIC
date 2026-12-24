@@ -2,6 +2,7 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import math
 import operator
 import os
@@ -18,6 +19,7 @@ from fastapi.responses import JSONResponse
 import jwt
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 from pwdlib import PasswordHash
 from pydantic import BaseModel, Field
@@ -113,6 +115,36 @@ class StatsOut(BaseModel):
 class AdminUserOut(UserOut):
     created_at: datetime
     calc_count: int
+
+
+class AuditLogOut(BaseModel):
+    id: int
+    actor_id: int | None
+    actor_email: str
+    action: str
+    target_id: int | None
+    target_email: str | None
+    details: dict
+    created_at: datetime
+
+
+def write_audit(conn, actor: dict, action: str, target: dict, details: dict) -> None:
+    conn.execute(
+        "INSERT INTO audit_logs (actor_id, actor_email, action, target_id, target_email, details) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (
+            actor["id"],
+            actor["email"],
+            action,
+            target["id"],
+            target["email"],
+            Jsonb(details),
+        ),
+    )
+
+
+def log_json(event: str, **fields) -> None:
+    print(json.dumps({"event": event, **fields}, separators=(",", ":")), flush=True)
 
 
 def normalize_email(raw: str) -> str:
@@ -294,18 +326,34 @@ app.add_middleware(
 async def add_security_headers(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or uuid4().hex[:12]
     request.state.request_id = request_id
+    start = time.perf_counter()
     response = await call_next(request)
+    duration_ms = round((time.perf_counter() - start) * 1000, 1)
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path != "/health":
+        log_json(
+            "http_request",
+            request_id=request_id,
+            method=request.method,
+            path=request.url.path,
+            status=response.status_code,
+            duration_ms=duration_ms,
+        )
     return response
 
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     req_id = getattr(request.state, "request_id", None) or uuid4().hex[:12]
-    print(f"Unhandled error request_id={req_id} path={request.url.path}: {exc}")
+    log_json(
+        "unhandled_error",
+        request_id=req_id,
+        path=request.url.path,
+        error_type=type(exc).__name__,
+    )
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error", "request_id": req_id},
@@ -614,6 +662,14 @@ def admin_set_role(
                 "UPDATE users SET role = %s WHERE id = %s RETURNING id, email, role",
                 (payload.role, user_id),
             ).fetchone()
+            if target["role"] != payload.role:
+                write_audit(
+                    conn,
+                    actor,
+                    "role_changed",
+                    target,
+                    {"from": target["role"], "to": payload.role},
+                )
         return updated
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
@@ -626,14 +682,32 @@ def admin_delete_user(user_id: int, actor: dict = Depends(require_admin)):
     try:
         with get_conn() as conn:
             target = conn.execute(
-                "SELECT id, role FROM users WHERE id = %s",
+                "SELECT id, email, role FROM users WHERE id = %s",
                 (user_id,),
             ).fetchone()
             if target is None:
                 raise HTTPException(status_code=404, detail="User not found")
             enforce_can_manage(actor, target)
+            write_audit(conn, actor, "user_deleted", target, {"role": target["role"]})
             conn.execute("DELETE FROM users WHERE id = %s", (user_id,))
         return {"deleted": user_id}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.get("/api/admin/audit", response_model=list[AuditLogOut])
+def admin_audit_logs(
+    limit: int = Query(default=20, ge=1, le=100),
+    _: dict = Depends(require_admin),
+):
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, actor_id, actor_email, action, target_id, target_email, "
+                "details, created_at FROM audit_logs ORDER BY id DESC LIMIT %s",
+                (limit,),
+            ).fetchall()
+        return rows
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
