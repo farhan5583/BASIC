@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const API_URL = import.meta.env.VITE_API_URL || "";
 const OP_LABEL = { "+": "+", "-": "−", "*": "×", "/": "÷" };
 const THEMES = ["light", "dark", "system"];
 
@@ -50,9 +50,8 @@ function ThemeIcon({ mode }) {
 
 export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "system");
-  const [token, setToken] = useState(() => localStorage.getItem("token") || "");
   const [user, setUser] = useState(null);
-  const [authChecked, setAuthChecked] = useState(() => !localStorage.getItem("token"));
+  const [authChecked, setAuthChecked] = useState(false);
   const [authMode, setAuthMode] = useState("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -117,14 +116,14 @@ export default function App() {
   async function apiFetch(path, options = {}) {
     const res = await fetch(`${API_URL}${path}`, {
       ...options,
+      credentials: "include",
       headers: {
         ...(options.body ? { "Content-Type": "application/json" } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...options.headers,
       },
     });
-    if (res.status === 401 && token) {
-      handleLogout();
+    if (res.status === 401 && user) {
+      resetSession();
       throw new Error("Session expired, please sign in again");
     }
     return res;
@@ -165,23 +164,14 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!token) {
-      setUser(null);
-      setAuthChecked(true);
-      return;
-    }
     let active = true;
-    fetch(`${API_URL}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    fetch(`${API_URL}/api/auth/me`, { credentials: "include" })
       .then(async (res) => {
         if (!active) return;
         if (res.ok) {
           setUser(await res.json());
           setOnline(true);
         } else if (res.status === 401) {
-          localStorage.removeItem("token");
-          setToken("");
           setUser(null);
         } else {
           setOnline(false);
@@ -199,7 +189,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [token]);
+  }, []);
 
   useEffect(() => {
     if (!user) return;
@@ -234,6 +224,7 @@ export default function App() {
       }
       const res = await fetch(`${API_URL}/api/auth/login`, {
         method: "POST",
+        credentials: "include",
         headers,
         body,
       });
@@ -242,10 +233,8 @@ export default function App() {
         setAuthError(formatDetail(data, "Sign in failed"));
         return;
       }
-      localStorage.setItem("token", data.access_token);
       setRows([]);
       setHistoryLoading(true);
-      setToken(data.access_token);
       setUser(data.user);
       setPassword("");
       setOnline(true);
@@ -257,15 +246,25 @@ export default function App() {
     }
   }
 
-  function handleLogout() {
-    localStorage.removeItem("token");
-    setToken("");
+  function resetSession() {
     setUser(null);
     setRows([]);
     setStats(null);
     setUsers([]);
     setView("calc");
     pressClear();
+  }
+
+  async function handleLogout() {
+    try {
+      await fetch(`${API_URL}/api/auth/logout`, {
+        method: "POST",
+        credentials: "include",
+      });
+    } catch {
+      // Clear local UI state even if network call fails.
+    }
+    resetSession();
   }
 
   function pressClear() {
