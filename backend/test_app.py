@@ -618,5 +618,83 @@ class MigrationAndPoolTests(unittest.TestCase):
             conn.transaction.return_value.__exit__.assert_called_once()
 
 
+class RedisStateTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(backend.app)
+        backend._auth_hits.clear()
+        backend.app.dependency_overrides[backend.get_current_user] = lambda: {
+            "id": 1,
+            "email": "admin@b.com",
+            "role": "admin",
+        }
+
+    def tearDown(self):
+        backend.app.dependency_overrides.clear()
+        backend._auth_hits.clear()
+
+    def test_admin_stats_cache_miss_then_hit_and_invalidation(self):
+        store = {}
+        fake_r = MagicMock()
+        fake_r.get.side_effect = lambda k: store.get(k)
+        fake_r.setex.side_effect = lambda k, ttl, v: store.__setitem__(k, v)
+        fake_r.delete.side_effect = lambda k: store.pop(k, None)
+
+        stats = {
+            "total_users": 2,
+            "total_calculations": 5,
+            "calculations_today": 3,
+            "top_operator": "+",
+        }
+        with patch.object(backend, "redis_client", fake_r):
+            with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=stats)) as mock_db:
+                first = self.client.get("/api/admin/stats")
+                second = self.client.get("/api/admin/stats")
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.headers.get("x-cache"), "MISS")
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(second.headers.get("x-cache"), "HIT")
+            self.assertEqual(second.json(), stats)
+            self.assertEqual(mock_db.call_count, 1)
+
+            calc_row = {
+                "id": 1,
+                "a": 2.0,
+                "op": "+",
+                "b": 3.0,
+                "result": 5.0,
+                "created_at": "2026-12-24T00:00:00+00:00",
+            }
+            with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=calc_row)):
+                self.assertEqual(
+                    self.client.post("/api/calculate", json={"a": 2, "op": "+", "b": 3}).status_code,
+                    201,
+                )
+            self.assertNotIn(backend.STATS_CACHE_KEY, store)
+
+    def test_redis_rate_limiter_blocks_after_limit(self):
+        counts = {}
+        fake_r = MagicMock()
+
+        def incr(key):
+            counts[key] = counts.get(key, 0) + 1
+            return counts[key]
+
+        fake_r.incr.side_effect = incr
+        fake_r.ttl.return_value = 45
+        with patch.object(backend, "redis_client", fake_r):
+            with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=None)):
+                for _ in range(backend.RATE_LIMIT_MAX):
+                    res = self.client.post(
+                        "/api/auth/login", json={"email": "a@b.com", "password": "wrong1"}
+                    )
+                    self.assertEqual(res.status_code, 401)
+                blocked = self.client.post(
+                    "/api/auth/login", json={"email": "a@b.com", "password": "wrong1"}
+                )
+        self.assertEqual(blocked.status_code, 429)
+        self.assertEqual(blocked.headers.get("retry-after"), "45")
+        fake_r.expire.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
