@@ -114,12 +114,72 @@ class ApiTests(unittest.TestCase):
                 "created_at": "2026-12-23T00:00:00+00:00",
             }
         ]
-        conn = fake_conn(fetchall=rows)
+        conn = MagicMock()
+        cur_count = MagicMock()
+        cur_count.fetchone.return_value = {"total": 1}
+        cur_rows = MagicMock()
+        cur_rows.fetchall.return_value = rows
+        conn.execute.side_effect = [cur_count, cur_rows]
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
         with patch.object(backend, "get_conn", return_value=conn):
             res = self.client.get("/api/history")
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(len(res.json()), 1)
-        self.assertEqual(conn.execute.call_args[0][1], (1,))
+        body = res.json()
+        self.assertEqual(body["total"], 1)
+        self.assertEqual(body["limit"], 10)
+        self.assertEqual(body["offset"], 0)
+        self.assertFalse(body["has_more"])
+        self.assertEqual(len(body["items"]), 1)
+        self.assertEqual(conn.execute.call_args_list[0][0][1], (1,))
+        self.assertEqual(conn.execute.call_args_list[1][0][1], (1, 10, 0))
+
+    def test_history_pagination_and_operator_filter(self):
+        conn = MagicMock()
+        cur_count = MagicMock()
+        cur_count.fetchone.return_value = {"total": 5}
+        cur_rows = MagicMock()
+        cur_rows.fetchall.return_value = [
+            {
+                "id": 3,
+                "a": 6.0,
+                "op": "/",
+                "b": 2.0,
+                "result": 3.0,
+                "created_at": "2026-12-23T00:00:00+00:00",
+            }
+        ]
+        conn.execute.side_effect = [cur_count, cur_rows]
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
+        with patch.object(backend, "get_conn", return_value=conn):
+            res = self.client.get("/api/history?limit=1&offset=2&op=/")
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertTrue(body["has_more"])
+        self.assertEqual(conn.execute.call_args_list[0][0][1], (1, "/"))
+        self.assertEqual(conn.execute.call_args_list[1][0][1], (1, "/", 1, 2))
+
+        self.assertEqual(self.client.get("/api/history?op=%25").status_code, 422)
+        self.assertEqual(self.client.get("/api/history?limit=101").status_code, 422)
+        self.assertEqual(self.client.get("/api/history?offset=-1").status_code, 422)
+
+    def test_request_id_generated_and_echoed(self):
+        auto = self.client.get("/health")
+        self.assertTrue(auto.headers.get("x-request-id"))
+        echoed = self.client.get("/health", headers={"X-Request-ID": "trace-123"})
+        self.assertEqual(echoed.headers.get("x-request-id"), "trace-123")
+
+    def test_unhandled_exception_returns_safe_500_json(self):
+        client = TestClient(backend.app, raise_server_exceptions=False)
+        with patch.object(backend, "get_conn", side_effect=ZeroDivisionError("secret internal path")):
+            res = client.get("/api/history", headers={"X-Request-ID": "err-42"})
+        self.assertEqual(res.status_code, 500)
+        self.assertEqual(
+            res.json(), {"detail": "Internal server error", "request_id": "err-42"}
+        )
+        self.assertNotIn("secret internal path", res.text)
+        self.assertEqual(res.headers.get("x-request-id"), "err-42")
 
     def test_delete_found_and_missing_or_unowned(self):
         conn_ok = fake_conn(fetchone={"id": 1})
@@ -142,7 +202,15 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.delete("/api/history/1").status_code, 401)
 
     def test_cors_header_allowed_origin(self):
-        with patch.object(backend, "get_conn", return_value=fake_conn(fetchall=[])):
+        conn = MagicMock()
+        cur_count = MagicMock()
+        cur_count.fetchone.return_value = {"total": 0}
+        cur_rows = MagicMock()
+        cur_rows.fetchall.return_value = []
+        conn.execute.side_effect = [cur_count, cur_rows]
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
+        with patch.object(backend, "get_conn", return_value=conn):
             res = self.client.get(
                 "/api/history", headers={"Origin": "http://localhost:3000"}
             )
