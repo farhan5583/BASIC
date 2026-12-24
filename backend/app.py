@@ -34,17 +34,27 @@ CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin', 'superadmin')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'
+    CHECK (role IN ('user', 'admin', 'superadmin'));
+
 CREATE TABLE IF NOT EXISTS calculations (
     id SERIAL PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
     a DOUBLE PRECISION NOT NULL,
     op TEXT NOT NULL CHECK (op IN ('+', '-', '*', '/')),
     b DOUBLE PRECISION NOT NULL,
     result DOUBLE PRECISION NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE calculations
+    ADD COLUMN IF NOT EXISTS user_id INTEGER
+    REFERENCES users(id) ON DELETE CASCADE;
 """
 
 
@@ -57,6 +67,11 @@ class CalcIn(BaseModel):
 class AuthIn(BaseModel):
     email: str
     password: str = Field(min_length=6, max_length=128)
+
+
+class RoleIn(BaseModel):
+    # superadmin can only be assigned directly in Postgres, never via API.
+    role: Literal["user", "admin"]
 
 
 def normalize_email(raw: str) -> str:
@@ -89,11 +104,33 @@ def get_current_user(authorization: str | None = Header(default=None)) -> dict:
     token = authorization.removeprefix("Bearer ").strip()
     try:
         payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGO])
-        return {"id": int(payload["sub"]), "email": payload["email"]}
+        user_id = int(payload["sub"])
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, email, role FROM users WHERE id = %s",
+                (user_id,),
+            ).fetchone()
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except (jwt.PyJWTError, KeyError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    if row is None:
+        raise HTTPException(status_code=401, detail="User no longer exists")
+    return row
+
+
+def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if user["role"] not in ("admin", "superadmin"):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
+
+def enforce_can_manage(actor: dict, target: dict) -> None:
+    if target["role"] == "superadmin":
+        raise HTTPException(status_code=403, detail="Cannot modify a superadmin")
+    if target["role"] == "admin" and actor["role"] != "superadmin":
+        raise HTTPException(status_code=403, detail="Only superadmin can manage admins")
 
 
 def compute(a: float, op: str, b: float) -> float:
@@ -144,7 +181,7 @@ origins = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
@@ -175,7 +212,7 @@ def register(payload: AuthIn):
         with get_conn() as conn:
             row = conn.execute(
                 "INSERT INTO users (email, password_hash) "
-                "VALUES (%s, %s) RETURNING id, email",
+                "VALUES (%s, %s) RETURNING id, email, role",
                 (email, pw_hash),
             ).fetchone()
         return row
@@ -191,7 +228,7 @@ def login(payload: AuthIn):
     try:
         with get_conn() as conn:
             row = conn.execute(
-                "SELECT id, email, password_hash FROM users WHERE email = %s",
+                "SELECT id, email, role, password_hash FROM users WHERE email = %s",
                 (email,),
             ).fetchone()
         if row is None or not password_hash.verify(payload.password, row["password_hash"]):
@@ -200,7 +237,7 @@ def login(payload: AuthIn):
         return {
             "access_token": token,
             "token_type": "bearer",
-            "user": {"id": row["id"], "email": row["email"]},
+            "user": {"id": row["id"], "email": row["email"], "role": row["role"]},
         }
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
@@ -212,12 +249,14 @@ def me(user: dict = Depends(get_current_user)):
 
 
 @app.get("/api/history")
-def list_history():
+def list_history(user: dict = Depends(get_current_user)):
     try:
         with get_conn() as conn:
             rows = conn.execute(
                 "SELECT id, a, op, b, result, created_at "
-                "FROM calculations ORDER BY id DESC LIMIT 50"
+                "FROM calculations WHERE user_id = %s "
+                "ORDER BY id DESC LIMIT 50",
+                (user["id"],),
             ).fetchall()
         return rows
     except RuntimeError as exc:
@@ -225,7 +264,7 @@ def list_history():
 
 
 @app.post("/api/calculate", status_code=201)
-def calculate(payload: CalcIn):
+def calculate(payload: CalcIn, user: dict = Depends(get_current_user)):
     try:
         result = compute(payload.a, payload.op, payload.b)
     except ValueError as exc:
@@ -234,10 +273,10 @@ def calculate(payload: CalcIn):
     try:
         with get_conn() as conn:
             row = conn.execute(
-                "INSERT INTO calculations (a, op, b, result) "
-                "VALUES (%s, %s, %s, %s) "
+                "INSERT INTO calculations (user_id, a, op, b, result) "
+                "VALUES (%s, %s, %s, %s, %s) "
                 "RETURNING id, a, op, b, result, created_at",
-                (payload.a, payload.op, payload.b, result),
+                (user["id"], payload.a, payload.op, payload.b, result),
             ).fetchone()
         return row
     except RuntimeError as exc:
@@ -245,12 +284,12 @@ def calculate(payload: CalcIn):
 
 
 @app.delete("/api/history/{calc_id}")
-def delete_calculation(calc_id: int):
+def delete_calculation(calc_id: int, user: dict = Depends(get_current_user)):
     try:
         with get_conn() as conn:
             row = conn.execute(
-                "DELETE FROM calculations WHERE id = %s RETURNING id",
-                (calc_id,),
+                "DELETE FROM calculations WHERE id = %s AND user_id = %s RETURNING id",
+                (calc_id, user["id"]),
             ).fetchone()
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
@@ -258,6 +297,88 @@ def delete_calculation(calc_id: int):
     if row is None:
         raise HTTPException(status_code=404, detail="Calculation not found")
     return {"deleted": calc_id}
+
+
+@app.get("/api/admin/stats")
+def admin_stats(_: dict = Depends(require_admin)):
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*)::int FROM users) AS total_users,
+                    (SELECT COUNT(*)::int FROM calculations) AS total_calculations,
+                    (SELECT COUNT(*)::int FROM calculations
+                     WHERE created_at >= CURRENT_DATE) AS calculations_today,
+                    (SELECT op FROM calculations
+                     GROUP BY op ORDER BY COUNT(*) DESC LIMIT 1) AS top_operator
+                """
+            ).fetchone()
+        return row
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.get("/api/admin/users")
+def admin_list_users(_: dict = Depends(require_admin)):
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT u.id, u.email, u.role, u.created_at,
+                       COUNT(c.id)::int AS calc_count
+                FROM users u
+                LEFT JOIN calculations c ON c.user_id = u.id
+                GROUP BY u.id
+                ORDER BY u.id ASC
+                """
+            ).fetchall()
+        return rows
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.patch("/api/admin/users/{user_id}/role")
+def admin_set_role(
+    user_id: int, payload: RoleIn, actor: dict = Depends(require_admin)
+):
+    if user_id == actor["id"]:
+        raise HTTPException(status_code=400, detail="Cannot change your own role")
+    try:
+        with get_conn() as conn:
+            target = conn.execute(
+                "SELECT id, email, role FROM users WHERE id = %s",
+                (user_id,),
+            ).fetchone()
+            if target is None:
+                raise HTTPException(status_code=404, detail="User not found")
+            enforce_can_manage(actor, target)
+            updated = conn.execute(
+                "UPDATE users SET role = %s WHERE id = %s RETURNING id, email, role",
+                (payload.role, user_id),
+            ).fetchone()
+        return updated
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(user_id: int, actor: dict = Depends(require_admin)):
+    if user_id == actor["id"]:
+        raise HTTPException(status_code=400, detail="Cannot delete your own account")
+    try:
+        with get_conn() as conn:
+            target = conn.execute(
+                "SELECT id, role FROM users WHERE id = %s",
+                (user_id,),
+            ).fetchone()
+            if target is None:
+                raise HTTPException(status_code=404, detail="User not found")
+            enforce_can_manage(actor, target)
+            conn.execute("DELETE FROM users WHERE id = %s", (user_id,))
+        return {"deleted": user_id}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
 
 if __name__ == "__main__":

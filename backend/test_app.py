@@ -19,6 +19,11 @@ def fake_conn(fetchone=None, fetchall=None):
     return conn
 
 
+def auth_headers(user_id=1, email="a@b.com"):
+    token = backend.create_access_token(user_id, email)
+    return {"Authorization": f"Bearer {token}"}
+
+
 class CalculatorLogicTests(unittest.TestCase):
     def test_operations(self):
         self.assertEqual(backend.compute(2, "+", 3), 5)
@@ -38,6 +43,19 @@ class CalculatorLogicTests(unittest.TestCase):
 class ApiTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(backend.app)
+        self.env = patch.dict(
+            os.environ, {"JWT_SECRET": "test-secret-for-unit-tests-only-32b+"}
+        )
+        self.env.start()
+        backend.app.dependency_overrides[backend.get_current_user] = lambda: {
+            "id": 1,
+            "email": "a@b.com",
+            "role": "user",
+        }
+
+    def tearDown(self):
+        backend.app.dependency_overrides.clear()
+        self.env.stop()
 
     def test_health_ok(self):
         with patch.object(backend, "get_conn") as mock_conn:
@@ -57,7 +75,7 @@ class ApiTests(unittest.TestCase):
             res = self.client.get("/ready")
         self.assertEqual(res.status_code, 503)
 
-    def test_calculate_success(self):
+    def test_calculate_success_scopes_to_user(self):
         row = {
             "id": 1,
             "a": 12.0,
@@ -66,10 +84,13 @@ class ApiTests(unittest.TestCase):
             "result": 3.0,
             "created_at": "2026-12-23T00:00:00+00:00",
         }
-        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=row)):
+        conn = fake_conn(fetchone=row)
+        with patch.object(backend, "get_conn", return_value=conn):
             res = self.client.post("/api/calculate", json={"a": 12, "op": "/", "b": 4})
         self.assertEqual(res.status_code, 201)
         self.assertEqual(res.json()["result"], 3.0)
+        args = conn.execute.call_args[0][1]
+        self.assertEqual(args[0], 1)  # user_id
 
     def test_calculate_divide_by_zero(self):
         res = self.client.post("/api/calculate", json={"a": 5, "op": "/", "b": 0})
@@ -79,7 +100,7 @@ class ApiTests(unittest.TestCase):
         res = self.client.post("/api/calculate", json={"a": 5, "op": "%", "b": 2})
         self.assertEqual(res.status_code, 422)
 
-    def test_history_list(self):
+    def test_history_list_scopes_to_user(self):
         rows = [
             {
                 "id": 1,
@@ -90,18 +111,32 @@ class ApiTests(unittest.TestCase):
                 "created_at": "2026-12-23T00:00:00+00:00",
             }
         ]
-        with patch.object(backend, "get_conn", return_value=fake_conn(fetchall=rows)):
+        conn = fake_conn(fetchall=rows)
+        with patch.object(backend, "get_conn", return_value=conn):
             res = self.client.get("/api/history")
         self.assertEqual(res.status_code, 200)
         self.assertEqual(len(res.json()), 1)
+        self.assertEqual(conn.execute.call_args[0][1], (1,))
 
-    def test_delete_found_and_missing(self):
-        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone={"id": 1})):
+    def test_delete_found_and_missing_or_unowned(self):
+        conn_ok = fake_conn(fetchone={"id": 1})
+        with patch.object(backend, "get_conn", return_value=conn_ok):
             res = self.client.delete("/api/history/1")
         self.assertEqual(res.status_code, 200)
+        self.assertEqual(conn_ok.execute.call_args[0][1], (1, 1))
+
         with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=None)):
             res = self.client.delete("/api/history/999")
         self.assertEqual(res.status_code, 404)
+
+    def test_calculator_routes_require_auth(self):
+        backend.app.dependency_overrides.clear()
+        self.assertEqual(self.client.get("/api/history").status_code, 401)
+        self.assertEqual(
+            self.client.post("/api/calculate", json={"a": 1, "op": "+", "b": 2}).status_code,
+            401,
+        )
+        self.assertEqual(self.client.delete("/api/history/1").status_code, 401)
 
     def test_cors_header_allowed_origin(self):
         with patch.object(backend, "get_conn", return_value=fake_conn(fetchall=[])):
@@ -112,16 +147,17 @@ class ApiTests(unittest.TestCase):
             res.headers.get("access-control-allow-origin"), "http://localhost:3000"
         )
 
-    def test_cors_preflight_allows_authorization(self):
+    def test_cors_preflight_allows_patch_and_authorization(self):
         res = self.client.options(
-            "/api/auth/me",
+            "/api/admin/users/2/role",
             headers={
                 "Origin": "http://localhost:3000",
-                "Access-Control-Request-Method": "GET",
-                "Access-Control-Request-Headers": "authorization",
+                "Access-Control-Request-Method": "PATCH",
+                "Access-Control-Request-Headers": "authorization,content-type",
             },
         )
         self.assertEqual(res.status_code, 200)
+        self.assertIn("PATCH", res.headers.get("access-control-allow-methods", ""))
         self.assertIn(
             "Authorization", res.headers.get("access-control-allow-headers", "")
         )
@@ -130,21 +166,26 @@ class ApiTests(unittest.TestCase):
 class AuthTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(backend.app)
-        self.env = patch.dict(os.environ, {"JWT_SECRET": "test-secret-for-unit-tests-only-32b+"})
+        self.env = patch.dict(
+            os.environ, {"JWT_SECRET": "test-secret-for-unit-tests-only-32b+"}
+        )
         self.env.start()
 
     def tearDown(self):
+        backend.app.dependency_overrides.clear()
         self.env.stop()
 
     def test_register_success_hides_password(self):
         with patch.object(
-            backend, "get_conn", return_value=fake_conn(fetchone={"id": 1, "email": "a@b.com"})
+            backend,
+            "get_conn",
+            return_value=fake_conn(fetchone={"id": 1, "email": "a@b.com", "role": "user"}),
         ):
             res = self.client.post(
                 "/api/auth/register", json={"email": "A@B.com", "password": "secret"}
             )
         self.assertEqual(res.status_code, 201)
-        self.assertEqual(res.json(), {"id": 1, "email": "a@b.com"})
+        self.assertEqual(res.json(), {"id": 1, "email": "a@b.com", "role": "user"})
         self.assertNotIn("password", res.json())
         self.assertNotIn("password_hash", res.json())
 
@@ -166,8 +207,8 @@ class AuthTests(unittest.TestCase):
 
     def test_login_and_me_flow(self):
         hashed = backend.password_hash.hash("secret")
-        user_row = {"id": 7, "email": "a@b.com", "password_hash": hashed}
-        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=user_row)):
+        login_row = {"id": 7, "email": "a@b.com", "role": "user", "password_hash": hashed}
+        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=login_row)):
             ok = self.client.post(
                 "/api/auth/login", json={"email": "a@b.com", "password": "secret"}
             )
@@ -175,17 +216,20 @@ class AuthTests(unittest.TestCase):
                 "/api/auth/login", json={"email": "a@b.com", "password": "wrong1"}
             )
         self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.json()["user"]["role"], "user")
         token = ok.json()["access_token"]
         self.assertEqual(bad.status_code, 401)
         self.assertEqual(bad.json()["detail"], "Invalid email or password")
 
-        me_ok = self.client.get(
-            "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
-        )
+        me_row = {"id": 7, "email": "a@b.com", "role": "admin"}
+        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=me_row)):
+            me_ok = self.client.get(
+                "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
+            )
         self.assertEqual(me_ok.status_code, 200)
-        self.assertEqual(me_ok.json(), {"id": 7, "email": "a@b.com"})
+        self.assertEqual(me_ok.json(), me_row)
 
-    def test_me_rejects_missing_or_tampered_token(self):
+    def test_me_rejects_missing_tampered_or_deleted_user(self):
         self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
         self.assertEqual(
             self.client.get(
@@ -193,6 +237,109 @@ class AuthTests(unittest.TestCase):
             ).status_code,
             401,
         )
+        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=None)):
+            res = self.client.get("/api/auth/me", headers=auth_headers(99, "gone@b.com"))
+        self.assertEqual(res.status_code, 401)
+
+
+class AdminRbacTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(backend.app)
+
+    def tearDown(self):
+        backend.app.dependency_overrides.clear()
+
+    def as_role(self, role, user_id=1):
+        backend.app.dependency_overrides[backend.get_current_user] = lambda: {
+            "id": user_id,
+            "email": f"{role}@b.com",
+            "role": role,
+        }
+
+    def test_regular_user_forbidden_on_admin_routes(self):
+        self.as_role("user")
+        self.assertEqual(self.client.get("/api/admin/stats").status_code, 403)
+        self.assertEqual(self.client.get("/api/admin/users").status_code, 403)
+        self.assertEqual(
+            self.client.patch("/api/admin/users/2/role", json={"role": "admin"}).status_code,
+            403,
+        )
+        self.assertEqual(self.client.delete("/api/admin/users/2").status_code, 403)
+
+    def test_admin_stats_and_users(self):
+        self.as_role("admin")
+        stats = {
+            "total_users": 3,
+            "total_calculations": 12,
+            "calculations_today": 4,
+            "top_operator": "*",
+        }
+        with patch.object(backend, "get_conn", return_value=fake_conn(fetchone=stats)):
+            res = self.client.get("/api/admin/stats")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), stats)
+
+        users = [
+            {
+                "id": 1,
+                "email": "boss@b.com",
+                "role": "superadmin",
+                "created_at": "2026-12-24T00:00:00+00:00",
+                "calc_count": 5,
+            }
+        ]
+        with patch.object(backend, "get_conn", return_value=fake_conn(fetchall=users)):
+            res = self.client.get("/api/admin/users")
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn("password_hash", res.json()[0])
+
+    def test_cannot_assign_superadmin_or_modify_self(self):
+        self.as_role("superadmin", user_id=1)
+        self.assertEqual(
+            self.client.patch("/api/admin/users/2/role", json={"role": "superadmin"}).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.patch("/api/admin/users/1/role", json={"role": "user"}).status_code,
+            400,
+        )
+        self.assertEqual(self.client.delete("/api/admin/users/1").status_code, 400)
+
+    def test_admin_cannot_demote_or_delete_superadmin_or_admin(self):
+        self.as_role("admin", user_id=2)
+        for target_role in ("superadmin", "admin"):
+            with patch.object(
+                backend,
+                "get_conn",
+                return_value=fake_conn(fetchone={"id": 1, "email": "x@b.com", "role": target_role}),
+            ):
+                self.assertEqual(
+                    self.client.patch("/api/admin/users/1/role", json={"role": "user"}).status_code,
+                    403,
+                )
+                self.assertEqual(self.client.delete("/api/admin/users/1").status_code, 403)
+
+    def test_superadmin_can_demote_and_delete_admin_only(self):
+        self.as_role("superadmin", user_id=1)
+        conn = MagicMock()
+        cur_find = MagicMock()
+        cur_find.fetchone.return_value = {"id": 2, "email": "a@b.com", "role": "admin"}
+        cur_upd = MagicMock()
+        cur_upd.fetchone.return_value = {"id": 2, "email": "a@b.com", "role": "user"}
+        conn.execute.side_effect = [cur_find, cur_upd]
+        conn.__enter__.return_value = conn
+        conn.__exit__.return_value = False
+        with patch.object(backend, "get_conn", return_value=conn):
+            res = self.client.patch("/api/admin/users/2/role", json={"role": "user"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["role"], "user")
+
+        with patch.object(
+            backend,
+            "get_conn",
+            return_value=fake_conn(fetchone={"id": 3, "role": "superadmin"}),
+        ):
+            self.assertEqual(self.client.delete("/api/admin/users/3").status_code, 403)
 
 
 if __name__ == "__main__":

@@ -64,11 +64,33 @@ export default function App() {
   const [lastExpr, setLastExpr] = useState("");
   const [justSolved, setJustSolved] = useState(false);
   const [rows, setRows] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [online, setOnline] = useState(true);
   const [error, setError] = useState("");
+  const [view, setView] = useState("calc");
+  const [stats, setStats] = useState(null);
+  const [users, setUsers] = useState([]);
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [pending, setPending] = useState({});
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
+  const isAdmin = user?.role === "admin" || user?.role === "superadmin";
+  const isPending = (key) => Boolean(pending[key]);
+
+  async function runPending(key, fn) {
+    if (pending[key]) return;
+    setPending((p) => ({ ...p, [key]: true }));
+    try {
+      await fn();
+    } finally {
+      setPending((p) => {
+        const next = { ...p };
+        delete next[key];
+        return next;
+      });
+    }
+  }
 
   useEffect(() => () => clearTimeout(toastTimer.current), []);
 
@@ -92,11 +114,54 @@ export default function App() {
     }
   }, [theme]);
 
-  async function loadHistory() {
-    const res = await fetch(`${API_URL}/api/history`);
-    if (!res.ok) throw new Error("Could not load history");
-    setRows(await res.json());
-    setOnline(true);
+  async function apiFetch(path, options = {}) {
+    const res = await fetch(`${API_URL}${path}`, {
+      ...options,
+      headers: {
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...options.headers,
+      },
+    });
+    if (res.status === 401 && token) {
+      handleLogout();
+      throw new Error("Session expired, please sign in again");
+    }
+    return res;
+  }
+
+  async function loadHistory(showSkeleton = false) {
+    if (showSkeleton) setHistoryLoading(true);
+    try {
+      const res = await apiFetch("/api/history");
+      if (!res.ok) throw new Error("Could not load history");
+      setRows(await res.json());
+      setOnline(true);
+    } finally {
+      if (showSkeleton) setHistoryLoading(false);
+    }
+  }
+
+  async function loadAdmin() {
+    setAdminBusy(true);
+    setError("");
+    try {
+      const [sRes, uRes] = await Promise.all([
+        apiFetch("/api/admin/stats"),
+        apiFetch("/api/admin/users"),
+      ]);
+      if (!sRes.ok || !uRes.ok) {
+        const data = await (!sRes.ok ? sRes : uRes).json();
+        throw new Error(formatDetail(data, "Could not load admin data"));
+      }
+      setStats(await sRes.json());
+      setUsers(await uRes.json());
+      setOnline(true);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setAdminBusy(false);
+    }
   }
 
   useEffect(() => {
@@ -138,11 +203,15 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
-    loadHistory().catch((err) => {
+    loadHistory(true).catch((err) => {
       setOnline(false);
       setError(err.message);
     });
   }, [user]);
+
+  useEffect(() => {
+    if (isAdmin && view === "admin") loadAdmin();
+  }, [isAdmin, view]);
 
   async function handleAuthSubmit(e) {
     e.preventDefault();
@@ -174,6 +243,8 @@ export default function App() {
         return;
       }
       localStorage.setItem("token", data.access_token);
+      setRows([]);
+      setHistoryLoading(true);
       setToken(data.access_token);
       setUser(data.user);
       setPassword("");
@@ -191,6 +262,9 @@ export default function App() {
     setToken("");
     setUser(null);
     setRows([]);
+    setStats(null);
+    setUsers([]);
+    setView("calc");
     pressClear();
   }
 
@@ -270,14 +344,13 @@ export default function App() {
     setBusy(true);
     setError("");
     try {
-      const res = await fetch(`${API_URL}/api/calculate`, {
+      const res = await apiFetch("/api/calculate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ a: Number(a), op, b: Number(b) }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.detail || "Request failed");
+        setError(formatDetail(data, "Request failed"));
         return;
       }
       setLastExpr(`${data.a} ${OP_LABEL[data.op]} ${data.b} =`);
@@ -286,23 +359,66 @@ export default function App() {
       setB("");
       setJustSolved(true);
       await loadHistory();
-    } catch {
+    } catch (err) {
       setOnline(false);
-      setError("Cannot reach backend API");
+      setError(err.message || "Cannot reach backend API");
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleDelete(row) {
-    try {
-      const res = await fetch(`${API_URL}/api/history/${row.id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Delete failed");
-      await loadHistory();
-      showToast(`Deleted ${row.a} ${OP_LABEL[row.op] || row.op} ${row.b}`);
-    } catch (err) {
-      setError(err.message);
-    }
+  function handleDelete(row) {
+    return runPending(`hist-${row.id}`, async () => {
+      try {
+        const res = await apiFetch(`/api/history/${row.id}`, { method: "DELETE" });
+        if (!res.ok) throw new Error("Delete failed");
+        await loadHistory();
+        showToast(`Deleted ${row.a} ${OP_LABEL[row.op] || row.op} ${row.b}`);
+      } catch (err) {
+        setError(err.message);
+      }
+    });
+  }
+
+  function canManage(target) {
+    if (!isAdmin || target.id === user.id || target.role === "superadmin") return false;
+    if (target.role === "admin" && user.role !== "superadmin") return false;
+    return true;
+  }
+
+  function handleRoleChange(target) {
+    return runPending(`role-${target.id}`, async () => {
+      const nextRole = target.role === "admin" ? "user" : "admin";
+      try {
+        const res = await apiFetch(`/api/admin/users/${target.id}/role`, {
+          method: "PATCH",
+          body: JSON.stringify({ role: nextRole }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(formatDetail(data, "Role update failed"));
+        await loadAdmin();
+        showToast(`${target.email} is now ${nextRole}`);
+      } catch (err) {
+        setError(err.message);
+      }
+    });
+  }
+
+  function handleDeleteUser(target) {
+    return runPending(`user-${target.id}`, async () => {
+      try {
+        const res = await apiFetch(`/api/admin/users/${target.id}`, {
+          method: "DELETE",
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(formatDetail(data, "Delete failed"));
+        await loadAdmin();
+        await loadHistory();
+        showToast(`Deleted user ${target.email}`);
+      } catch (err) {
+        setError(err.message);
+      }
+    });
   }
 
   const exprLine = lastExpr || (op ? `${a} ${OP_LABEL[op]}` : "");
@@ -345,6 +461,15 @@ export default function App() {
               <span className={`dot${online ? "" : " offline"}`} />
               {online ? "Database Synced" : "API Offline"}
             </span>
+            {isAdmin && (
+              <button
+                type="button"
+                className={`pill admin-toggle${view === "admin" ? " active" : ""}`}
+                onClick={() => setView((v) => (v === "admin" ? "calc" : "admin"))}
+              >
+                {view === "admin" ? "Calculator" : "Admin"}
+              </button>
+            )}
             {user && (
               <button type="button" className="pill logout-btn" onClick={handleLogout} title={user.email}>
                 <span className="user-email">{user.email}</span>
@@ -423,6 +548,96 @@ export default function App() {
               </button>
             </form>
           </section>
+        ) : view === "admin" && isAdmin ? (
+          <section className="glass-panel admin-panel" aria-label="Admin dashboard">
+            <div className="history-header">
+              <h2>Admin Dashboard</h2>
+              <span className="role-badge role-super">{user.role}</span>
+            </div>
+
+            {error && (
+              <div className="error-banner" role="alert">
+                {error}
+              </div>
+            )}
+
+            <div className="stats-grid">
+              <div className="stat-card">
+                <span className="stat-label">Total Users</span>
+                <span className="stat-value">{stats ? stats.total_users : "…"}</span>
+              </div>
+              <div className="stat-card">
+                <span className="stat-label">Total Calculations</span>
+                <span className="stat-value">{stats ? stats.total_calculations : "…"}</span>
+              </div>
+              <div className="stat-card">
+                <span className="stat-label">Today</span>
+                <span className="stat-value">{stats ? stats.calculations_today : "…"}</span>
+              </div>
+              <div className="stat-card">
+                <span className="stat-label">Top Operator</span>
+                <span className="stat-value">
+                  {stats ? (OP_LABEL[stats.top_operator] || stats.top_operator || "—") : "…"}
+                </span>
+              </div>
+            </div>
+
+            <div className="history-header admin-users-head">
+              <h2>Users</h2>
+              <span className="count">{users.length}</span>
+            </div>
+
+            {adminBusy && users.length === 0 ? (
+              <div className="empty">Loading users…</div>
+            ) : (
+              <div className="users-list">
+                {users.map((u) => (
+                  <article className="history-row user-row" key={u.id}>
+                    <div className="row-body">
+                      <div className="user-row-top">
+                        <span className="user-row-email">{u.email}</span>
+                        <span className={`role-badge role-${u.role}`}>{u.role}</span>
+                      </div>
+                      <div className="row-time">
+                        {u.calc_count} calc{u.calc_count === 1 ? "" : "s"} · Joined{" "}
+                        {new Date(u.created_at).toLocaleDateString()}
+                      </div>
+                    </div>
+                    {canManage(u) ? (
+                      <div className="user-actions">
+                        <button
+                          type="button"
+                          className="role-action-btn"
+                          onClick={() => handleRoleChange(u)}
+                          disabled={isPending(`role-${u.id}`) || isPending(`user-${u.id}`)}
+                        >
+                          {isPending(`role-${u.id}`) && <span className="spinner" aria-hidden="true" />}
+                          <span>{u.role === "admin" ? "Demote" : "Make Admin"}</span>
+                        </button>
+                        <button
+                          className="del-btn"
+                          type="button"
+                          onClick={() => handleDeleteUser(u)}
+                          disabled={isPending(`user-${u.id}`) || isPending(`role-${u.id}`)}
+                          aria-label={`Delete user ${u.email}`}
+                        >
+                          {isPending(`user-${u.id}`) ? (
+                            <span className="spinner" aria-hidden="true" />
+                          ) : (
+                            <TrashIcon />
+                          )}
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="protected-label">
+                        {u.id === user.id ? "You" : "Protected"}
+                      </span>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
         ) : (
         <div className="layout">
           <section className="glass-panel" aria-label="Calculator">
@@ -469,10 +684,23 @@ export default function App() {
           <section className="glass-panel history-panel" aria-label="Calculation history">
             <div className="history-header">
               <h2>Saved History</h2>
-              <span className="count">{rows.length}</span>
+              <span className="count">{historyLoading ? "…" : rows.length}</span>
             </div>
 
-            {rows.length === 0 ? (
+            {historyLoading ? (
+              <div className="history-list" aria-busy="true" aria-label="Loading history">
+                {[0, 1, 2].map((i) => (
+                  <div className="history-row skeleton-row" key={i} aria-hidden="true">
+                    <div className="row-body">
+                      <div className="skel skel-expr" />
+                      <div className="skel skel-result" />
+                      <div className="skel skel-time" />
+                    </div>
+                    <div className="skel skel-btn" />
+                  </div>
+                ))}
+              </div>
+            ) : rows.length === 0 ? (
               <div className="empty">No calculations saved yet.</div>
             ) : (
               <div className="history-list">
@@ -487,9 +715,14 @@ export default function App() {
                       className="del-btn"
                       type="button"
                       onClick={() => handleDelete(r)}
+                      disabled={isPending(`hist-${r.id}`)}
                       aria-label={`Delete ${r.a} ${r.op} ${r.b}`}
                     >
-                      <TrashIcon />
+                      {isPending(`hist-${r.id}`) ? (
+                        <span className="spinner" aria-hidden="true" />
+                      ) : (
+                        <TrashIcon />
+                      )}
                     </button>
                   </article>
                 ))}
